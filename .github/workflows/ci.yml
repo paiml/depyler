@@ -26,6 +26,7 @@ jobs:
     uses: paiml/.github/.github/workflows/sovereign-ci.yml@main
     with:
       repo: ${{ github.event.repository.name }}
+      runs_on: '["self-hosted","X64","Linux","build"]'
     secrets: inherit
 
   # Top-level gate: org ruleset requires a check context named exactly "gate".
