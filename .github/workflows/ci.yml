@@ -26,6 +26,10 @@ jobs:
     uses: paiml/.github/.github/workflows/sovereign-ci.yml@main
     with:
       repo: ${{ github.event.repository.name }}
+      # Pin the x86 build pool: the default pool includes arm64 hosts (gx10-*), and the
+      # sovereign-ci:stable digest has no linux/arm64 manifest ("no matching manifest for
+      # linux/arm64/v8", PR #293 run 47533019120).
+      runs_on: '["self-hosted","X64","Linux","build"]'
     secrets: inherit
 
   # Top-level gate: org ruleset requires a check context named exactly "gate".
