@@ -17,5 +17,8 @@ jobs:
     with:
       repo: ${{ github.event.repository.name }}
       run_benchmarks: true
+      # Pin the x86 build pool: the default pool includes arm64 hosts, and the
+      # sovereign-ci:stable digest has no linux/arm64 manifest (Nightly Bench run 47279820199).
+      runs_on: '["self-hosted","X64","Linux","build"]'
     secrets: inherit
 
