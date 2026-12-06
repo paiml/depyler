@@ -832,6 +832,16 @@ fn test_fstring_format_spec() {
     assert!(code.contains("format!") || code.contains("value"));
 }
 
+// DEPYLER-0286: the format spec of an f-string field must reach the generated format string.
+#[test]
+fn test_DEPYLER_0286_fstring_format_spec_precision_honored() {
+    let code = transpile(r#"x = f"{value:.3f}""#);
+    assert!(
+        code.contains("{:.3}") || code.contains("{:.3f}"),
+        "precision spec dropped from generated code: {code}"
+    );
+}
+
 // ============================================================================
 // AWAIT EXPRESSIONS
 // ============================================================================
