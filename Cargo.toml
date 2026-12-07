@@ -165,17 +165,25 @@ opt-level = 1
 incremental = true
 codegen-units = 16
 
+# Dev/test RAM diet (CB-2130..CB-2132): drop full DWARF (`debug = true`) and
+# incremental caches (`incremental = true`) to cut dev/test compile & link peak RSS
+# across the 16-crate workspace while preserving `panic = "abort"` and `opt-level = 0`.
 [profile.dev]
 panic = "abort"
 opt-level = 0
-debug = true
-incremental = true
+debug = 0
+incremental = false
+
+[profile.dev.package."*"]
+debug = 0
 
 # Test profile: opt-level=1 prevents 200+ minute debug-mode test runs (GH-246)
 # 27K tests in depyler-core are compute-heavy; opt-level=0 causes 3470% CPU for hours
 [profile.test]
 inherits = "dev"
-opt-level = 1
+opt-level = 1  # cb-2131-allow: GH-246 27K tests in depyler-core time out at opt-level=0
+debug = 0
+incremental = false
 
 [profile.bench]
 inherits = "release"

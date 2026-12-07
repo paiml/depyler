@@ -413,6 +413,12 @@ pub fn generate_synthetic_corpus_sized(samples_per_category: usize) -> TrainingD
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::OnceLock;
+
+    fn shared_default_synthetic() -> &'static TrainingDataset {
+        static DATASET: OnceLock<TrainingDataset> = OnceLock::new();
+        DATASET.get_or_init(generate_synthetic_corpus)
+    }
 
     #[test]
     fn test_synthetic_config_default() {
@@ -459,7 +465,7 @@ mod tests {
 
     #[test]
     fn test_default_generator() {
-        let dataset = generate_synthetic_corpus();
+        let dataset = shared_default_synthetic();
         // 2000 per category * 6 categories = 12000
         assert!(dataset.len() >= 12000, "Got {} samples", dataset.len());
     }
@@ -624,7 +630,7 @@ mod tests {
 
         let verificar = build_verificar_corpus();
         let depyler = build_combined_corpus();
-        let synthetic = generate_synthetic_corpus();
+        let synthetic = shared_default_synthetic();
 
         eprintln!("\n=== Oracle Training Corpus Composition ===");
         eprintln!("  Verificar:  {:>6} samples", verificar.len());
