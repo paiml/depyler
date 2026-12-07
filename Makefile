@@ -401,7 +401,7 @@ quality-gate: lint clippy complexity-check ## Run quality checks
 	@echo "Quality gate passed ✅"
 # #@ Linting (bashrs-style: auto-fix vs strict)
 .PHONY: lint
-lint: lint-rust ## Run linters with auto-fix (development, non-blocking)
+lint: lint-rust lint-no-nightly-binary test-release-workflow ## Run linters with auto-fix and release hygiene checks
 	@echo "✅ Linting complete (auto-fixed where possible)"
 
 .PHONY: lint-rust
@@ -1033,6 +1033,11 @@ lint-scripts: ## Lint all shell scripts with bashrs
 lint-no-nightly-binary: ## Verify no stale nightly binary release publishing (R297)
 	@bash scripts/lint-no-nightly-binary.sh --self-test
 	@bash scripts/lint-no-nightly-binary.sh
+
+.PHONY: test-release-workflow
+test-release-workflow: ## Verify release.yml DP-1/DP-5/R283 invariants and mutants
+	@bash scripts/test-release-workflow.sh --self-test
+	@bash scripts/test-release-workflow.sh
 
 .PHONY: bashrs-report
 bashrs-report: ## Generate comprehensive bashrs validation report

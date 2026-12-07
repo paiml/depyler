@@ -168,6 +168,66 @@ EOF
   return 0
 }
 
+run_r283_case() {
+  local script_file="$1"
+  local label="$2"
+  local is_ancestor="$3"
+  local ci_runs_json="$4"
+  local gate_checks_json="$5"
+  local expected_rc="$6"
+
+  local case_dir="$WORK_TMP/r283-$label"
+  local origin_dir="$case_dir/origin.git"
+  local work_dir="$case_dir/work"
+  local stub_bin="$case_dir/bin"
+  mkdir -p "$origin_dir" "$stub_bin"
+
+  git init --bare -b main "$origin_dir" >/dev/null 2>&1
+  git clone "$origin_dir" "$work_dir" >/dev/null 2>&1
+  git -C "$work_dir" config user.email 'test@example.com'
+  git -C "$work_dir" config user.name 'test'
+  printf 'v1\n' > "$work_dir/f.txt"
+  git -C "$work_dir" add f.txt
+  git -C "$work_dir" commit -m 'init' >/dev/null 2>&1
+  git -C "$work_dir" push origin main >/dev/null 2>&1
+
+  if [[ "$is_ancestor" == 'no' ]]; then
+    git -C "$work_dir" checkout -b side >/dev/null 2>&1
+    printf 'side\n' > "$work_dir/side.txt"
+    git -C "$work_dir" add side.txt
+    git -C "$work_dir" commit -m 'unmerged' >/dev/null 2>&1
+  fi
+
+  local tag_sha=''
+  tag_sha="$(git -C "$work_dir" rev-parse HEAD)"
+  local runs_payload="${ci_runs_json//__SHA__/$tag_sha}"
+  local checks_payload="${gate_checks_json//__SHA__/$tag_sha}"
+
+  install -m 0755 /dev/stdin "$stub_bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  *"/actions/runs"*) printf '%s\n' "$STUB_CI_RUNS" ;;
+  *"/check-runs"*) printf '%s\n' "$STUB_GATE_CHECKS" ;;
+  *) exit 1 ;;
+esac
+EOF
+
+  local actual_rc=0
+  if (cd "$work_dir" && env PATH="$stub_bin:$PATH" GITHUB_REPOSITORY='paiml/depyler' TAG='v4.1.3' \
+    STUB_CI_RUNS="$runs_payload" STUB_GATE_CHECKS="$checks_payload" bash "$script_file" >/dev/null 2>&1); then
+    actual_rc=0
+  else
+    actual_rc=$?
+  fi
+
+  if [ "$actual_rc" -ne "$expected_rc" ]; then
+    printf 'FAIL r283-case [%s]: expected rc=%d, got rc=%d\n' "$label" "$expected_rc" "$actual_rc" >&2
+    return 1
+  fi
+  return 0
+}
+
 check_static_hygiene() {
   local wf="$1"
   awk '
@@ -175,9 +235,9 @@ check_static_hygiene() {
       bad_gate = 0; bad_cargo = 0; bad_ubuntu = 0
       has_checkout = 0; has_depth = 0
     }
+    /^[[:space:]]*#/ { next }
     /actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1/ { has_checkout = 1 }
     /fetch-depth:[[:space:]]*0/ { has_depth = 1 }
-    /^[[:space:]]*#/ { next }
     /clean-room-gate\.yml/ { bad_gate = 1 }
     /cargo[[:space:]]+(publish|package)/ { bad_cargo = 1 }
     /ubuntu-latest/ { bad_ubuntu = 1 }
@@ -262,6 +322,20 @@ verify_workflow() {
   run_tag_case "$tag_sh" 'push' 'v-depyler-4.1.3' 1 '' || fail_count=$((fail_count+1))
   run_tag_case "$tag_sh" 'workflow_dispatch' '' 1 '' || fail_count=$((fail_count+1))
 
+  # 2b. Behavioral R283 step tests (ancestor-of-main + main ci.yml + github-actions gate check)
+  local ok_runs='{"workflow_runs":[{"path":".github/workflows/ci.yml","head_sha":"__SHA__","head_branch":"main","event":"push","status":"completed","conclusion":"success"}]}'
+  local pr_runs='{"workflow_runs":[{"path":".github/workflows/ci.yml","head_sha":"__SHA__","head_branch":"main","event":"pull_request","status":"completed","conclusion":"success"}]}'
+  local fail_runs='{"workflow_runs":[{"path":".github/workflows/ci.yml","head_sha":"__SHA__","head_branch":"main","event":"push","status":"completed","conclusion":"failure"}]}'
+  local ok_gate='{"check_runs":[{"name":"gate","head_sha":"__SHA__","app":{"slug":"github-actions"},"status":"completed","conclusion":"success"}]}'
+  local fail_gate='{"check_runs":[{"name":"gate","head_sha":"__SHA__","app":{"slug":"github-actions"},"status":"completed","conclusion":"failure"}]}'
+  local wrong_app_gate='{"check_runs":[{"name":"gate","head_sha":"__SHA__","app":{"slug":"third-party"},"status":"completed","conclusion":"success"}]}'
+  run_r283_case "$ci_sh" 'pass' 'yes' "$ok_runs" "$ok_gate" 0 || fail_count=$((fail_count+1))
+  run_r283_case "$ci_sh" 'not-ancestor' 'no' "$ok_runs" "$ok_gate" 1 || fail_count=$((fail_count+1))
+  run_r283_case "$ci_sh" 'pr-event-only' 'yes' "$pr_runs" "$ok_gate" 1 || fail_count=$((fail_count+1))
+  run_r283_case "$ci_sh" 'ci-failed' 'yes' "$fail_runs" "$ok_gate" 1 || fail_count=$((fail_count+1))
+  run_r283_case "$ci_sh" 'gate-failed' 'yes' "$ok_runs" "$fail_gate" 1 || fail_count=$((fail_count+1))
+  run_r283_case "$ci_sh" 'gate-wrong-app' 'yes' "$ok_runs" "$wrong_app_gate" 1 || fail_count=$((fail_count+1))
+
   # 3. Cargo.toml version match step tests (against actual repo Cargo.toml)
   local current_ver=''
   current_ver="$(awk '
@@ -311,7 +385,7 @@ verify_workflow() {
     printf 'test-release-workflow: FAILED (%d failure(s))\n' "$fail_count" >&2
     return 1
   fi
-  printf 'test-release-workflow: ALL checks passed (static + 8 tag + 2 version + 5 DP-5 Latest)\n'
+  printf 'test-release-workflow: ALL checks passed (static + 8 tag + 6 R283 + 2 version + 5 DP-5 Latest)\n'
   return 0
 }
 
@@ -327,6 +401,20 @@ run_self_test() {
     printf 'self-test: failed to create temp dir\n' >&2
     return 2
   fi
+
+  # Baseline: unmodified release.yml MUST pass before testing mutants
+  rc=0
+  if bash "$0" --workflow "$real_wf" --repo-root "$repo_root" >/dev/null 2>&1; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    printf 'FAIL self-test [baseline-real-workflow]: expected exit 0, got %d\n' "$rc" >&2
+    rm -rf "${mut_tmp:?}"
+    return 1
+  fi
+  printf 'PASS self-test [baseline-real-workflow]: unmodified release.yml passed\n'
 
   # Mutant 1: break --latest="$LATEST" by hardcoding --latest=true
   sed 's/--latest="\$LATEST"/--latest=true/g' "$real_wf" > "$mut_tmp/mut-latest.yml"
@@ -387,13 +475,43 @@ run_self_test() {
     printf 'PASS self-test [anti-vacuity-missing-wf]: exit 2\n'
   fi
 
+  # Mutant 5: break R283 ancestor check
+  sed 's/! git merge-base --is-ancestor/false \&\& ! git merge-base --is-ancestor/' "$real_wf" > "$mut_tmp/mut-r283.yml"
+  rc=0
+  if bash "$0" --workflow "$mut_tmp/mut-r283.yml" --repo-root "$repo_root" >/dev/null 2>&1; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then
+    printf 'FAIL self-test [mutant-skip-r283-ancestor]: expected failure, got exit 0\n' >&2
+    fail_count=$((fail_count+1))
+  else
+    printf 'PASS self-test [mutant-skip-r283-ancestor]: killed (exit %d)\n' "$rc"
+  fi
+
+  # Mutant 6: comment out fetch-depth: 0 (must not satisfy static check)
+  sed 's/fetch-depth: 0/# fetch-depth: 0/' "$real_wf" > "$mut_tmp/mut-commented-depth.yml"
+  rc=0
+  if bash "$0" --workflow "$mut_tmp/mut-commented-depth.yml" --repo-root "$repo_root" >/dev/null 2>&1; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then
+    printf 'FAIL self-test [mutant-commented-fetch-depth]: expected failure, got exit 0\n' >&2
+    fail_count=$((fail_count+1))
+  else
+    printf 'PASS self-test [mutant-commented-fetch-depth]: killed (exit %d)\n' "$rc"
+  fi
+
   rm -rf "${mut_tmp:?}"
 
   if [ "$fail_count" -ne 0 ]; then
     printf 'test-release-workflow: self-test FAILED (%d case(s))\n' "$fail_count" >&2
     return 1
   fi
-  printf 'test-release-workflow: all 4 self-test mutant kills passed\n'
+  printf 'test-release-workflow: baseline + all 6 self-test mutant kills passed\n'
   return 0
 }
 

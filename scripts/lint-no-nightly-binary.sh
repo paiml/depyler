@@ -48,45 +48,71 @@ scan_file() {
   fi
 
   awk -v file="$file" '
-    BEGIN { bad = 0 }
-    {
-      low = tolower($0)
+    BEGIN { bad = 0; buf = ""; start_nr = 0 }
+    function check_line(raw, ln,   low, args, names) {
+      low = tolower(raw)
       if (low ~ /nightly[ \t]+binary[ \t]+built[ \t]+is[ \t]+hard[ \t]+requirement/) {
-        printf "FAIL %s:%d: stale nightly-binary hard-requirement claim (R297)\n", file, NR > "/dev/stderr"
+        printf "FAIL %s:%d: stale nightly-binary hard-requirement claim (R297)\n", file, ln > "/dev/stderr"
         bad = 1
       }
       if (low ~ /^[ \t]*#/) {
-        next
+        return
       }
       if (low ~ /(^|[ \t{,"\047_])(tag_name|automatic_release_tag|tag)["\047]?[ \t]*[:=][ \t]*["\047]?nightly([-_.$"\047 \t#,}]|$)/ ||
           low ~ /git[ \t]+tag[ \t](.*[ \t])?["\047]?nightly([-_.$"\047 \t]|$)/) {
-        printf "FAIL %s:%d: nightly release tag_name is banned (R297)\n", file, NR > "/dev/stderr"
+        printf "FAIL %s:%d: nightly release tag_name is banned (R297)\n", file, ln > "/dev/stderr"
         bad = 1
       }
       # Release prose (--notes/--title) may say "nightly"; a tag argument may not.
       args = low
       gsub(/[ \t](--notes-file|--notes|--title|-f|-n|-t)[ \t=]+("[^"]*"|\047[^\047]*\047|[^ \t]+)/, " ", args)
       if (args ~ /gh[ \t]+release[ \t]+(create|upload|edit|delete)[ \t](.*[ \t])?["\047]?nightly([-_.$"\047 \t]|$)/) {
-        printf "FAIL %s:%d: nightly binary gh release command is banned (R297)\n", file, NR > "/dev/stderr"
+        printf "FAIL %s:%d: nightly binary gh release command is banned (R297)\n", file, ln > "/dev/stderr"
         bad = 1
       }
       if (low ~ /releases\/(tags|download)\/nightly([-_.\/"\047 \t]|$)/) {
-        printf "FAIL %s:%d: nightly release URL/API path is banned (R297)\n", file, NR > "/dev/stderr"
+        printf "FAIL %s:%d: nightly release URL/API path is banned (R297)\n", file, ln > "/dev/stderr"
         bad = 1
       }
       if (low ~ /(refs\/tags\/nightly|git\/refs?\/tags\/nightly)([\/"\047 \t\^\{]|$)/) {
-        printf "FAIL %s:%d: nightly git tag ref manipulation is banned (R297)\n", file, NR > "/dev/stderr"
+        printf "FAIL %s:%d: nightly git tag ref manipulation is banned (R297)\n", file, ln > "/dev/stderr"
         bad = 1
       }
       # Upstream Rust toolchain archives are not our binaries.
       names = low
       gsub(/(^|[\/ \t"\047=])(rust|rustc|cargo|rust-std|clippy|rustfmt|miri)-nightly-(x86_64|aarch64)-(unknown|apple|pc)-/, " -", names)
       if (low !~ /^[ \t]*(restore-)?keys?:/ && names ~ /(-|\/)nightly-(linux|darwin|macos|windows|x86_64|aarch64)/) {
-        printf "FAIL %s:%d: nightly binary artifact naming is banned (R297)\n", file, NR > "/dev/stderr"
+        printf "FAIL %s:%d: nightly binary artifact naming is banned (R297)\n", file, ln > "/dev/stderr"
         bad = 1
       }
     }
-    END { exit bad }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (buf == "" && line ~ /^[ \t]*#/) {
+        check_line(line, NR)
+        next
+      }
+      if (buf == "") {
+        start_nr = NR
+      } else {
+        sub(/^[ \t]+/, "", line)
+        line = buf " " line
+      }
+      if (line ~ /\\[ \t]*$/) {
+        sub(/\\[ \t]*$/, "", line)
+        buf = line
+        next
+      }
+      buf = ""
+      check_line(line, start_nr)
+    }
+    END {
+      if (buf != "") {
+        check_line(buf, start_nr)
+      }
+      exit bad
+    }
   ' "$file"
 }
 
@@ -343,6 +369,12 @@ EOF
   printf '  - run: gh release create v1.0.0 -F nightly.md\n  - run: gh release create v1.0.1 --notes-file nightly.md\n          key: toolchain-nightly-linux-x86\n' \
     > "$SELF_TEST_TMP/notes/.github/workflows/r.yml"
   assert_case 'notes-file-and-cache-key-pass' 0 "$SELF_TEST_TMP/notes"
+
+  # 29. Backslash-continued gh release create -> exit 1
+  mkdir -p "$SELF_TEST_TMP/cont/.github/workflows"
+  printf '  - run: |\n      gh release create \\\n        nightly artifacts/*\n' \
+    > "$SELF_TEST_TMP/cont/.github/workflows/r.yml"
+  assert_case 'backslash-continued-gh-release-nightly' 1 "$SELF_TEST_TMP/cont"
 
   cleanup_self_test
   trap - EXIT
