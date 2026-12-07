@@ -2,6 +2,8 @@ use depyler_annotations::TranspilationAnnotations;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
+pub mod fstring_format;
+
 /// Symbol is an interned string identifier used for variable and function names throughout the HIR.
 pub type Symbol = String;
 

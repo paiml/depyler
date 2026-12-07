@@ -445,166 +445,118 @@ impl ExprConverter {
     }
 
     fn convert_call(c: ast::ExprCall) -> Result<HirExpr> {
-        // Special handling for sorted() with key parameter
-        if let ast::Expr::Name(n) = &*c.func {
-            if n.id.as_str() == "sorted" && !c.keywords.is_empty() {
-                // DEPYLER-0502: Extract key and reverse parameters
-                // reverse now supports dynamic expressions, not just constants
-                let mut key_lambda = None;
-                let mut reverse_expr: Option<Box<HirExpr>> = None;
-
-                for keyword in &c.keywords {
-                    if let Some(arg_name) = &keyword.arg {
-                        match arg_name.as_str() {
-                            "key" => {
-                                if let ast::Expr::Lambda(lambda) = &keyword.value {
-                                    key_lambda = Some(lambda.clone());
-                                } else {
-                                    bail!("sorted() key parameter must be a lambda");
-                                }
-                            }
-                            "reverse" => {
-                                // DEPYLER-0502: Convert reverse parameter as expression
-                                // Supports constants (True/False), variables (reverse), and expressions (not x)
-                                reverse_expr =
-                                    Some(Box::new(Self::convert(keyword.value.clone())?));
-                            }
-                            _ => {} // Ignore other parameters
-                        }
-                    }
-                }
-
-                // If we found a key lambda, create SortByKey
-                if let Some(lambda) = key_lambda {
-                    // Convert the iterable (first positional arg)
-                    if c.args.is_empty() {
-                        bail!("sorted() requires at least one argument");
-                    }
-                    let iterable = Box::new(Self::convert(c.args[0].clone())?);
-
-                    // Extract lambda parameters and body
-                    let key_params: Vec<String> =
-                        lambda.args.args.iter().map(|arg| arg.def.arg.to_string()).collect();
-
-                    let key_body = Box::new(Self::convert(*lambda.body.clone())?);
-
-                    return Ok(HirExpr::SortByKey { iterable, key_params, key_body, reverse_expr });
-                }
-
-                // DEPYLER-0307 + DEPYLER-0502: If reverse specified but no key, create SortByKey with identity function
-                // This ensures the reverse parameter is preserved in the HIR (whether constant or variable)
-                if reverse_expr.is_some() {
-                    if c.args.is_empty() {
-                        bail!("sorted() requires at least one argument");
-                    }
-                    let iterable = Box::new(Self::convert(c.args[0].clone())?);
-
-                    // Use identity function: lambda x: x
-                    let key_params = vec!["x".to_string()];
-                    let key_body = Box::new(HirExpr::Var("x".to_string()));
-
-                    return Ok(HirExpr::SortByKey { iterable, key_params, key_body, reverse_expr });
-                }
-            }
+        if let Some(sorted) = Self::try_convert_sorted_call(&c)? {
+            return Ok(sorted);
         }
-
-        // DEPYLER-0382: Handle *args unpacking for supported functions
-        // Check if any args use the Starred expression (unpacking operator)
-        let has_starred = c.args.iter().any(|arg| matches!(arg, ast::Expr::Starred(_)));
-
-        if has_starred {
-            // Special handling for os.path.join(*parts)
-            if let ast::Expr::Attribute(attr) = &*c.func {
-                // Check if this is os.path.join
-                if let ast::Expr::Attribute(inner_attr) = &*attr.value {
-                    if let ast::Expr::Name(module_name) = &*inner_attr.value {
-                        if module_name.id.as_str() == "os"
-                            && inner_attr.attr.as_str() == "path"
-                            && attr.attr.as_str() == "join"
-                        {
-                            // Extract the starred argument
-                            if let Some(ast::Expr::Starred(starred)) =
-                                c.args.iter().find(|arg| matches!(arg, ast::Expr::Starred(_)))
-                            {
-                                let parts_expr = Self::convert(*starred.value.clone())?;
-
-                                // Create a method call: parts.join(MAIN_SEPARATOR_STR)
-                                // We'll represent this as a special Call that the Rust generator knows how to handle
-                                return Ok(HirExpr::Call {
-                                    func: "__os_path_join_starred".to_string(),
-                                    args: vec![parts_expr],
-                                    kwargs: vec![],
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Special handling for print(*items)
-            if let ast::Expr::Name(name) = &*c.func {
-                if name.id.as_str() == "print" {
-                    // Extract the starred argument
-                    if let Some(ast::Expr::Starred(starred)) =
-                        c.args.iter().find(|arg| matches!(arg, ast::Expr::Starred(_)))
-                    {
-                        let items_expr = Self::convert(*starred.value.clone())?;
-
-                        // Create a special Call that the Rust generator knows how to handle
-                        return Ok(HirExpr::Call {
-                            func: "__print_starred".to_string(),
-                            args: vec![items_expr],
-                            kwargs: vec![],
-                        });
-                    }
-                }
-            }
-
-            // General case: For user-defined functions with *args, just pass the argument directly
-            // Python: func(*items) where func is user-defined
-            // Rust: func(items) where func accepts &[T] or Vec<T>
-            // This allows forwarding variadic arguments without special handling
-            // DEPYLER-0382: General forwarding for user-defined variadic functions
-            // We don't need to bail - just convert the starred args to regular args by unwrapping them
+        if let Some(starred) = Self::try_convert_starred_call(&c)? {
+            return Ok(starred);
         }
 
         let args = c.args.into_iter().map(Self::convert).collect::<Result<Vec<_>>>()?;
-
-        // DEPYLER-0364: Extract keyword arguments from Python AST
-        let kwargs: Vec<(String, HirExpr)> = c
-            .keywords
-            .into_iter()
-            .filter_map(|kw| {
-                // Only process keywords with explicit names (not **kwargs unpacking)
-                if let Some(arg_name) = kw.arg {
-                    let value = Self::convert(kw.value).ok()?;
-                    Some((arg_name.to_string(), value))
-                } else {
-                    None // Skip **kwargs unpacking for now
-                }
-            })
-            .collect();
+        let kwargs = Self::extract_call_kwargs(c.keywords);
 
         match &*c.func {
-            ast::Expr::Name(n) => {
-                // Simple function call
-                let func = n.id.to_string();
-                Ok(HirExpr::Call { func, args, kwargs })
-            }
+            ast::Expr::Name(n) => Ok(HirExpr::Call { func: n.id.to_string(), args, kwargs }),
             ast::Expr::Attribute(attr) => {
-                // Method call
                 let object = Box::new(Self::convert(*attr.value.clone())?);
-                let method = attr.attr.to_string();
-                Ok(HirExpr::MethodCall { object, method, args, kwargs })
+                Ok(HirExpr::MethodCall { object, method: attr.attr.to_string(), args, kwargs })
             }
-            // DEPYLER-0188: Subscript function call: handlers[name](args)
-            // Converts to DynamicCall where callee is an Index expression
             ast::Expr::Subscript(subscript) => {
                 let callee = Box::new(Self::convert_subscript(subscript.clone())?);
                 Ok(HirExpr::DynamicCall { callee, args, kwargs })
             }
             _ => bail!("Unsupported function call type: {:?}", c.func),
         }
+    }
+
+    fn try_convert_sorted_call(c: &ast::ExprCall) -> Result<Option<HirExpr>> {
+        let is_sorted = matches!(&*c.func, ast::Expr::Name(n) if n.id.as_str() == "sorted");
+        if !is_sorted || c.keywords.is_empty() {
+            return Ok(None);
+        }
+
+        let mut key_lambda = None;
+        let mut reverse_expr: Option<Box<HirExpr>> = None;
+        for keyword in &c.keywords {
+            match keyword.arg.as_deref() {
+                Some("key") => match &keyword.value {
+                    ast::Expr::Lambda(lambda) => key_lambda = Some(lambda.clone()),
+                    _ => bail!("sorted() key parameter must be a lambda"),
+                },
+                Some("reverse") => {
+                    reverse_expr = Some(Box::new(Self::convert(keyword.value.clone())?));
+                }
+                _ => {}
+            }
+        }
+
+        if key_lambda.is_none() && reverse_expr.is_none() {
+            return Ok(None);
+        }
+        if c.args.is_empty() {
+            bail!("sorted() requires at least one argument");
+        }
+        let iterable = Box::new(Self::convert(c.args[0].clone())?);
+        let (key_params, key_body) = match key_lambda {
+            Some(lambda) => (
+                lambda.args.args.iter().map(|arg| arg.def.arg.to_string()).collect(),
+                Box::new(Self::convert(*lambda.body.clone())?),
+            ),
+            None => (vec!["x".to_string()], Box::new(HirExpr::Var("x".to_string()))),
+        };
+        Ok(Some(HirExpr::SortByKey { iterable, key_params, key_body, reverse_expr }))
+    }
+
+    fn try_convert_starred_call(c: &ast::ExprCall) -> Result<Option<HirExpr>> {
+        let starred = c.args.iter().find_map(|arg| match arg {
+            ast::Expr::Starred(s) => Some(s),
+            _ => None,
+        });
+        let Some(starred) = starred else {
+            return Ok(None);
+        };
+
+        if Self::is_os_path_join(&c.func) {
+            let parts_expr = Self::convert(*starred.value.clone())?;
+            return Ok(Some(HirExpr::Call {
+                func: "__os_path_join_starred".to_string(),
+                args: vec![parts_expr],
+                kwargs: vec![],
+            }));
+        }
+        if matches!(&*c.func, ast::Expr::Name(n) if n.id.as_str() == "print") {
+            let items_expr = Self::convert(*starred.value.clone())?;
+            return Ok(Some(HirExpr::Call {
+                func: "__print_starred".to_string(),
+                args: vec![items_expr],
+                kwargs: vec![],
+            }));
+        }
+        Ok(None)
+    }
+
+    fn is_os_path_join(func: &ast::Expr) -> bool {
+        let ast::Expr::Attribute(attr) = func else {
+            return false;
+        };
+        let ast::Expr::Attribute(inner) = &*attr.value else {
+            return false;
+        };
+        let ast::Expr::Name(module) = &*inner.value else {
+            return false;
+        };
+        module.id.as_str() == "os" && inner.attr.as_str() == "path" && attr.attr.as_str() == "join"
+    }
+
+    fn extract_call_kwargs(keywords: Vec<ast::Keyword>) -> Vec<(String, HirExpr)> {
+        keywords
+            .into_iter()
+            .filter_map(|kw| {
+                let arg_name = kw.arg?;
+                let value = Self::convert(kw.value).ok()?;
+                Some((arg_name.to_string(), value))
+            })
+            .collect()
     }
 
     fn convert_subscript(s: ast::ExprSubscript) -> Result<HirExpr> {
@@ -691,79 +643,61 @@ impl ExprConverter {
     }
 
     fn convert_compare(c: ast::ExprCompare) -> Result<HirExpr> {
-        // Handle chained comparisons by desugaring them
-        // Example: 0 <= x <= 100 becomes (0 <= x) and (x <= 100)
-
         if c.ops.is_empty() || c.comparators.is_empty() {
             bail!("Compare expression must have at least one operator and comparator");
         }
-
-        // Special handling for 'is None', 'is True', 'is False' patterns (single comparison only)
-        if c.ops.len() == 1
-            && c.comparators.len() == 1
-            && matches!(c.ops[0], ast::CmpOp::Is | ast::CmpOp::IsNot)
-        {
-            let comparator = &c.comparators[0];
-            // Check if comparing with None
-            let is_none_comparison = matches!(comparator, ast::Expr::Constant(ref cons)
-                    if matches!(cons.value, ast::Constant::None));
-
-            if is_none_comparison {
-                // Convert 'x is None' to x.is_none(), 'x is not None' to x.is_some()
-                let object = Box::new(Self::convert(*c.left)?);
-                let method = if matches!(c.ops[0], ast::CmpOp::Is) {
-                    "is_none".to_string()
-                } else {
-                    "is_some".to_string()
-                };
-                return Ok(HirExpr::MethodCall { object, method, args: vec![], kwargs: vec![] });
-            }
-
-            // Check if comparing with True or False
-            let is_bool_comparison = matches!(comparator, ast::Expr::Constant(ref cons)
-                    if matches!(cons.value, ast::Constant::Bool(_)));
-
-            if is_bool_comparison {
-                // Convert 'x is True' to x == true, 'x is False' to x == false
-                // Convert 'x is not True' to x != true, 'x is not False' to x != false
-                let left_hir = Box::new(Self::convert(*c.left)?);
-                let right_hir = Box::new(Self::convert(comparator.clone())?);
-                let op = if matches!(c.ops[0], ast::CmpOp::Is) { BinOp::Eq } else { BinOp::NotEq };
-                return Ok(HirExpr::Binary { op, left: left_hir, right: right_hir });
-            }
+        if let Some(identity) = Self::try_convert_identity_compare(&c)? {
+            return Ok(identity);
         }
 
-        // Build chain: a op1 b op2 c becomes (a op1 b) and (b op2 c)
         let mut left_expr = *c.left;
         let mut comparisons = Vec::new();
-
         for (op, comparator) in c.ops.iter().zip(c.comparators.iter()) {
             let op_hir = convert_cmpop(op)?;
-            let left_hir = Box::new(Self::convert(left_expr.clone())?);
+            let left_hir = Box::new(Self::convert(left_expr)?);
             let right_hir = Box::new(Self::convert(comparator.clone())?);
-
             comparisons.push(HirExpr::Binary { op: op_hir, left: left_hir, right: right_hir });
-
-            // For next iteration, the right side becomes the left side
             left_expr = comparator.clone();
         }
 
-        // If only one comparison, return it directly
-        if comparisons.len() == 1 {
-            return Ok(comparisons.into_iter().next().expect("checked len == 1"));
-        }
-
-        // Chain multiple comparisons with AND
-        let mut result = comparisons[0].clone();
-        for comparison in comparisons.iter().skip(1) {
+        let mut iter = comparisons.into_iter();
+        let mut result = iter.next().expect("checked non-empty comparisons");
+        for comparison in iter {
             result = HirExpr::Binary {
                 op: BinOp::And,
                 left: Box::new(result),
-                right: Box::new(comparison.clone()),
+                right: Box::new(comparison),
             };
         }
-
         Ok(result)
+    }
+
+    fn try_convert_identity_compare(c: &ast::ExprCompare) -> Result<Option<HirExpr>> {
+        if c.ops.len() != 1 || c.comparators.len() != 1 {
+            return Ok(None);
+        }
+        let is_positive = match c.ops[0] {
+            ast::CmpOp::Is => true,
+            ast::CmpOp::IsNot => false,
+            _ => return Ok(None),
+        };
+        let ast::Expr::Constant(cons) = &c.comparators[0] else {
+            return Ok(None);
+        };
+        match &cons.value {
+            ast::Constant::None => {
+                let object = Box::new(Self::convert(*c.left.clone())?);
+                let method = if is_positive { "is_none" } else { "is_some" }.to_string();
+                Ok(Some(HirExpr::MethodCall { object, method, args: vec![], kwargs: vec![] }))
+            }
+            ast::Constant::Bool(_) => {
+                let left = Box::new(Self::convert(*c.left.clone())?);
+                let right = Box::new(Self::convert(c.comparators[0].clone())?);
+                let op = if is_positive { BinOp::Eq } else { BinOp::NotEq };
+                Ok(Some(HirExpr::Binary { op, left, right }))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn convert_list_comp(lc: ast::ExprListComp) -> Result<HirExpr> {
@@ -997,19 +931,16 @@ impl ExprConverter {
 
         for value in js.values {
             match value {
-                // Literal string parts
                 ast::Expr::Constant(c) => {
                     if let ast::Constant::Str(s) = c.value {
                         parts.push(FStringPart::Literal(s.to_string()));
                     }
                 }
-                // Formatted values (expressions to interpolate)
                 ast::Expr::FormattedValue(fv) => {
-                    let expr = Self::convert(*fv.value)?;
+                    let expr = Self::convert_formatted_value(fv)?;
                     parts.push(FStringPart::Expr(Box::new(expr)));
                 }
                 _ => {
-                    // Other expression types in f-strings (rare)
                     let expr = Self::convert(value)?;
                     parts.push(FStringPart::Expr(Box::new(expr)));
                 }
@@ -1017,6 +948,43 @@ impl ExprConverter {
         }
 
         Ok(HirExpr::FString { parts })
+    }
+
+    fn convert_formatted_value(fv: ast::ExprFormattedValue) -> Result<HirExpr> {
+        let expr = Self::convert(*fv.value)?;
+        let Some(spec_expr) = fv.format_spec else {
+            return Ok(expr);
+        };
+        let spec = Self::extract_fstring_format_spec(*spec_expr)?;
+        if spec.is_empty() {
+            Ok(expr)
+        } else {
+            Ok(fstring_format::wrap_fstring_format_spec(expr, spec))
+        }
+    }
+
+    fn extract_fstring_format_spec(spec_expr: ast::Expr) -> Result<String> {
+        match spec_expr {
+            ast::Expr::Constant(c) => match c.value {
+                ast::Constant::Str(s) => Ok(s.to_string()),
+                _ => Ok(fstring_format::DYNAMIC_SPEC_MARKER.to_string()),
+            },
+            ast::Expr::JoinedStr(js) => {
+                let mut spec = String::new();
+                for part in js.values {
+                    match part {
+                        ast::Expr::Constant(c) => {
+                            if let ast::Constant::Str(s) = c.value {
+                                spec.push_str(&s);
+                            }
+                        }
+                        _ => return Ok(fstring_format::DYNAMIC_SPEC_MARKER.to_string()),
+                    }
+                }
+                Ok(spec)
+            }
+            _ => Ok(fstring_format::DYNAMIC_SPEC_MARKER.to_string()),
+        }
     }
 
     fn convert_ifexp(i: ast::ExprIfExp) -> Result<HirExpr> {

@@ -249,13 +249,25 @@ impl<'a> ExprConverter<'a> {
         for part in parts {
             match part {
                 FStringPart::Literal(s) => {
-                    template.push_str(s);
+                    for ch in s.chars() {
+                        match ch {
+                            '{' => template.push_str("{{"),
+                            '}' => template.push_str("}}"),
+                            _ => template.push(ch),
+                        }
+                    }
                 }
                 FStringPart::Expr(expr) => {
-                    // Add {} placeholder to template
-                    template.push_str("{}");
-                    // Convert expression to Rust and add to args
-                    let arg_expr = self.convert(expr)?;
+                    let (inner_expr, format_spec) =
+                        crate::hir::fstring_format::unwrap_fstring_format_spec(expr);
+                    let placeholder = match format_spec {
+                        Some(spec) => {
+                            crate::hir::fstring_format::translate_python_format_spec(spec)?
+                        }
+                        None => "{}".to_string(),
+                    };
+                    template.push_str(&placeholder);
+                    let arg_expr = self.convert(inner_expr)?;
                     args.push(arg_expr);
                 }
             }
@@ -266,137 +278,94 @@ impl<'a> ExprConverter<'a> {
     }
 
     pub(super) fn convert_attribute(&self, value: &HirExpr, attr: &str) -> Result<syn::Expr> {
-        // Handle classmethod cls.ATTR → Self::ATTR
         if let HirExpr::Var(var_name) = value {
-            if var_name == "cls" && self.is_classmethod {
-                let attr_ident = make_ident(attr);
-                return Ok(parse_quote! { Self::#attr_ident });
-            }
-
-            // DEPYLER-1069: Handle datetime class constants (min, max, resolution)
-            // date.min → DepylerDate::new(1, 1, 1)
-            // datetime.min → DepylerDateTime::new(1, 1, 1, 0, 0, 0, 0)
-            // time.min → (0, 0, 0, 0)
-            let nasa_mode = self.type_mapper.nasa_mode;
-            if (var_name == "date" || var_name == "datetime" || var_name == "time")
-                && (attr == "min" || attr == "max")
-            {
-                if var_name == "date" {
-                    if nasa_mode {
-                        return Ok(if attr == "min" {
-                            parse_quote! { DepylerDate::new(1, 1, 1) }
-                        } else {
-                            parse_quote! { DepylerDate::new(9999, 12, 31) }
-                        });
-                    } else {
-                        return Ok(if attr == "min" {
-                            parse_quote! { chrono::NaiveDate::MIN }
-                        } else {
-                            parse_quote! { chrono::NaiveDate::MAX }
-                        });
-                    }
-                } else if var_name == "datetime" {
-                    if nasa_mode {
-                        return Ok(if attr == "min" {
-                            parse_quote! { DepylerDateTime::new(1, 1, 1, 0, 0, 0, 0) }
-                        } else {
-                            parse_quote! { DepylerDateTime::new(9999, 12, 31, 23, 59, 59, 999999) }
-                        });
-                    } else {
-                        return Ok(if attr == "min" {
-                            parse_quote! { chrono::NaiveDateTime::MIN }
-                        } else {
-                            parse_quote! { chrono::NaiveDateTime::MAX }
-                        });
-                    }
-                } else if var_name == "time" {
-                    if nasa_mode {
-                        return Ok(if attr == "min" {
-                            parse_quote! { (0u32, 0u32, 0u32, 0u32) }
-                        } else {
-                            parse_quote! { (23u32, 59u32, 59u32, 999999u32) }
-                        });
-                    } else {
-                        return Ok(if attr == "min" {
-                            parse_quote! { chrono::NaiveTime::MIN }
-                        } else {
-                            parse_quote! { chrono::NaiveTime::from_hms_micro_opt(23, 59, 59, 999999).expect("invalid time") }
-                        });
-                    }
-                }
-            }
-
-            // DEPYLER-1097: Handle sys module attribute access
-            // sys.argv → std::env::args().collect::<Vec<String>>()
-            // sys.version → Rust version string stub
-            // sys.platform → std::env::consts::OS
-            if var_name == "sys" {
-                match attr {
-                    "argv" => {
-                        return Ok(parse_quote! { std::env::args().collect::<Vec<String>>() });
-                    }
-                    "version" | "version_info" => {
-                        return Ok(parse_quote! { env!("CARGO_PKG_VERSION").to_string() });
-                    }
-                    "platform" => {
-                        return Ok(parse_quote! { std::env::consts::OS.to_string() });
-                    }
-                    "path" => {
-                        return Ok(parse_quote! { Vec::<String>::new() });
-                    }
-                    "stdin" => {
-                        return Ok(parse_quote! { std::io::stdin() });
-                    }
-                    "stdout" => {
-                        return Ok(parse_quote! { std::io::stdout() });
-                    }
-                    "stderr" => {
-                        return Ok(parse_quote! { std::io::stderr() });
-                    }
-                    "maxsize" => {
-                        return Ok(parse_quote! { i64::MAX });
-                    }
-                    _ => {} // Fall through for other sys attributes
-                }
-            }
-
-            // DEPYLER-0616: Detect enum/type constant access patterns
-            // TypeName.CONSTANT → TypeName::CONSTANT
-            // Heuristic: If name starts with uppercase and attr is ALL_CAPS, it's likely an enum constant
-            let first_char = var_name.chars().next().unwrap_or('a');
-            let is_type_name = first_char.is_uppercase();
-            // DEPYLER-CONVERGE-MULTI: Allow digits in constant names (e.g. FP8_E4M3)
-            let is_constant =
-                attr.chars().all(|c| c.is_uppercase() || c == '_' || c.is_ascii_digit());
-
-            if is_type_name && is_constant {
-                let type_ident = make_ident(var_name);
-                let attr_ident = make_ident(attr);
-                return Ok(parse_quote! { #type_ident::#attr_ident });
+            if let Some(special) = self.try_convert_var_attribute(var_name, attr) {
+                return Ok(special);
             }
         }
 
         let value_expr = self.convert(value)?;
-        // DEPYLER-0596: Use make_ident to handle keywords like "match"
         let attr_ident = make_ident(attr);
+        if crate::direct_rules::is_property_method(attr) {
+            return Ok(parse_quote! { #value_expr.#attr_ident() });
+        }
+        if matches!(value, HirExpr::Var(var_name) if var_name == "self") {
+            return Ok(parse_quote! { #value_expr.#attr_ident.clone() });
+        }
+        Ok(parse_quote! { #value_expr.#attr_ident })
+    }
 
-        // DEPYLER-0737: Check if this attribute is a @property method
-        // In Python, @property allows method access without (), but in Rust we need ()
-        let is_prop_method = crate::direct_rules::is_property_method(attr);
-
-        if is_prop_method {
-            // Property access needs method call syntax: obj.prop()
-            Ok(parse_quote! { #value_expr.#attr_ident() })
-        } else {
-            // Regular field access: obj.field
-            // DEPYLER-0740: For self.field accesses, add .clone() to avoid E0507 moves
-            // Python semantics don't consume values on field access, so cloning is safe
-            if let HirExpr::Var(var_name) = value {
-                if var_name == "self" {
-                    return Ok(parse_quote! { #value_expr.#attr_ident.clone() });
-                }
+    fn try_convert_var_attribute(&self, var_name: &str, attr: &str) -> Option<syn::Expr> {
+        if var_name == "cls" && self.is_classmethod {
+            let attr_ident = make_ident(attr);
+            return Some(parse_quote! { Self::#attr_ident });
+        }
+        if let Some(bound) =
+            Self::try_convert_datetime_bound(var_name, attr, self.type_mapper.nasa_mode)
+        {
+            return Some(bound);
+        }
+        if var_name == "sys" {
+            if let Some(sys_expr) = Self::try_convert_sys_attr(attr) {
+                return Some(sys_expr);
             }
-            Ok(parse_quote! { #value_expr.#attr_ident })
+        }
+        let is_type_name = var_name.chars().next().is_some_and(char::is_uppercase);
+        let is_constant = attr.chars().all(|c| c.is_uppercase() || c == '_' || c.is_ascii_digit());
+        if is_type_name && is_constant {
+            let type_ident = make_ident(var_name);
+            let attr_ident = make_ident(attr);
+            return Some(parse_quote! { #type_ident::#attr_ident });
+        }
+        None
+    }
+
+    fn try_convert_datetime_bound(
+        var_name: &str,
+        attr: &str,
+        nasa_mode: bool,
+    ) -> Option<syn::Expr> {
+        let is_min = match attr {
+            "min" => true,
+            "max" => false,
+            _ => return None,
+        };
+        match (var_name, nasa_mode, is_min) {
+            ("date", true, true) => Some(parse_quote! { DepylerDate::new(1, 1, 1) }),
+            ("date", true, false) => Some(parse_quote! { DepylerDate::new(9999, 12, 31) }),
+            ("date", false, true) => Some(parse_quote! { chrono::NaiveDate::MIN }),
+            ("date", false, false) => Some(parse_quote! { chrono::NaiveDate::MAX }),
+            ("datetime", true, true) => {
+                Some(parse_quote! { DepylerDateTime::new(1, 1, 1, 0, 0, 0, 0) })
+            }
+            ("datetime", true, false) => {
+                Some(parse_quote! { DepylerDateTime::new(9999, 12, 31, 23, 59, 59, 999999) })
+            }
+            ("datetime", false, true) => Some(parse_quote! { chrono::NaiveDateTime::MIN }),
+            ("datetime", false, false) => Some(parse_quote! { chrono::NaiveDateTime::MAX }),
+            ("time", true, true) => Some(parse_quote! { (0u32, 0u32, 0u32, 0u32) }),
+            ("time", true, false) => Some(parse_quote! { (23u32, 59u32, 59u32, 999999u32) }),
+            ("time", false, true) => Some(parse_quote! { chrono::NaiveTime::MIN }),
+            ("time", false, false) => Some(
+                parse_quote! { chrono::NaiveTime::from_hms_micro_opt(23, 59, 59, 999999).expect("invalid time") },
+            ),
+            _ => None,
+        }
+    }
+
+    fn try_convert_sys_attr(attr: &str) -> Option<syn::Expr> {
+        match attr {
+            "argv" => Some(parse_quote! { std::env::args().collect::<Vec<String>>() }),
+            "version" | "version_info" => {
+                Some(parse_quote! { env!("CARGO_PKG_VERSION").to_string() })
+            }
+            "platform" => Some(parse_quote! { std::env::consts::OS.to_string() }),
+            "path" => Some(parse_quote! { Vec::<String>::new() }),
+            "stdin" => Some(parse_quote! { std::io::stdin() }),
+            "stdout" => Some(parse_quote! { std::io::stdout() }),
+            "stderr" => Some(parse_quote! { std::io::stderr() }),
+            "maxsize" => Some(parse_quote! { i64::MAX }),
+            _ => None,
         }
     }
 

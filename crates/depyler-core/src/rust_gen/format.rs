@@ -84,8 +84,100 @@ fn run_rustfmt(code: &str) -> Result<String, std::io::Error> {
     }
 }
 
-/// Apply string replacements to fix common formatting issues
+/// Apply string replacements to fix common formatting issues outside string literals.
 fn apply_string_replacements(code: String) -> String {
+    apply_outside_string_literals(&code, apply_code_segment_replacements)
+}
+
+/// Apply `transform` only to code segments outside string literals
+/// so format specifiers like `"{:->10}"` are never corrupted by operator spacing rules.
+fn apply_outside_string_literals(code: &str, transform: fn(&str) -> String) -> String {
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut seg_start = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if let Some(end) = try_scan_raw_string_end(bytes, i) {
+            out.push_str(&transform(&code[seg_start..i]));
+            out.push_str(&code[i..end]);
+            seg_start = end;
+            i = end;
+        } else if is_string_literal_start(bytes, i) {
+            out.push_str(&transform(&code[seg_start..i]));
+            let end = scan_string_literal_end(bytes, i);
+            out.push_str(&code[i..end]);
+            seg_start = end;
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    if seg_start < code.len() {
+        out.push_str(&transform(&code[seg_start..]));
+    }
+    out
+}
+
+fn is_string_literal_start(bytes: &[u8], i: usize) -> bool {
+    if bytes[i] != b'"' {
+        return false;
+    }
+    if i > 0 && bytes[i - 1] == b'\\' {
+        return false;
+    }
+    !(i > 0 && bytes[i - 1] == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'')
+}
+
+fn try_scan_raw_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes[start] != b'r' || is_ident_byte(bytes, start) {
+        return None;
+    }
+    let quote_pos = skip_hashes(bytes, start + 1);
+    if bytes.get(quote_pos) != Some(&b'"') {
+        return None;
+    }
+    let hashes = quote_pos - (start + 1);
+    Some(find_raw_string_close(bytes, quote_pos + 1, hashes))
+}
+
+fn is_ident_byte(bytes: &[u8], start: usize) -> bool {
+    start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+}
+
+fn skip_hashes(bytes: &[u8], mut idx: usize) -> usize {
+    while bytes.get(idx) == Some(&b'#') {
+        idx += 1;
+    }
+    idx
+}
+
+fn find_raw_string_close(bytes: &[u8], mut k: usize, hashes: usize) -> usize {
+    while k < bytes.len() {
+        let end = k + 1 + hashes;
+        if bytes[k] == b'"' && end <= bytes.len() && bytes[k + 1..end].iter().all(|&b| b == b'#') {
+            return end;
+        }
+        k += 1;
+    }
+    bytes.len()
+}
+
+fn scan_string_literal_end(bytes: &[u8], quote_pos: usize) -> usize {
+    let mut i = quote_pos + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+        } else if bytes[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn apply_code_segment_replacements(code: &str) -> String {
     code.replace(" ; ", ";\n    ")
         .replace(" { ", " {\n    ")
         .replace(" } ", "\n}\n")
@@ -501,5 +593,20 @@ fn main( ){
         assert!(output.contains("&self"), "Reference spacing");
         assert!(!output.contains(".sqrt ()"), "Method call spacing");
         assert!(!output.contains("println !"), "Macro spacing");
+    }
+
+    #[test]
+    fn test_gh286_preserves_format_spec_inside_string_literals() {
+        let input =
+            r#"fn fmt(s: &str)->String{format!("{:->10}|{:<10}|{:>10}", s, s, s)}"#.to_string();
+        let output = apply_string_replacements(input);
+        assert!(
+            output.contains(r#"format!("{:->10}|{:<10}|{:>10}""#),
+            "format specifiers inside string literals must not be mutated: {output}"
+        );
+        assert!(
+            output.contains(" -> String"),
+            "return arrow outside strings still formatted: {output}"
+        );
     }
 }

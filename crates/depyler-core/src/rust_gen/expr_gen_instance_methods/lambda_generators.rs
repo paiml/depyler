@@ -260,66 +260,89 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         if parts.is_empty() {
             return Ok(parse_quote! { "".to_string() });
         }
-
-        let has_expressions = parts.iter().any(|p| matches!(p, FStringPart::Expr(_)));
-
-        if !has_expressions {
-            let mut result = String::new();
-            for part in parts {
-                if let FStringPart::Literal(s) = part {
-                    result.push_str(s);
-                }
-            }
+        if !parts.iter().any(|p| matches!(p, FStringPart::Expr(_))) {
+            let result: String = parts
+                .iter()
+                .filter_map(|p| match p {
+                    FStringPart::Literal(s) => Some(s.as_str()),
+                    FStringPart::Expr(_) => None,
+                })
+                .collect();
             return Ok(parse_quote! { #result.to_string() });
         }
 
         let mut template = String::new();
         let mut args = Vec::new();
-
         for part in parts {
-            match part {
-                FStringPart::Literal(s) => {
-                    template.push_str(s);
-                }
-                FStringPart::Expr(expr) => {
-                    let arg_expr = expr.to_rust_expr(self.ctx)?;
-                    let is_argparse_option = self.fstring_is_argparse_option(expr);
-                    let needs_debug_fmt = self.fstring_needs_debug_fmt(expr);
-                    let is_pathbuf = self.fstring_is_pathbuf(expr);
-
-                    let final_arg = if is_argparse_option {
-                        parse_quote! {
-                            {
-                                match &#arg_expr {
-                                    Some(v) => format!("{}", v),
-                                    None => "None".to_string(),
-                                }
-                            }
-                        }
-                    } else if is_pathbuf {
-                        parse_quote! { #arg_expr.display() }
-                    } else {
-                        arg_expr
-                    };
-
-                    if is_argparse_option || is_pathbuf {
-                        template.push_str("{}");
-                    } else if needs_debug_fmt {
-                        template.push_str("{:?}");
-                    } else {
-                        template.push_str("{}");
-                    }
-
-                    args.push(final_arg);
-                }
-            }
+            self.append_fstring_part(part, &mut template, &mut args)?;
         }
-
         if args.is_empty() {
             Ok(parse_quote! { #template.to_string() })
         } else {
             Ok(parse_quote! { format!(#template, #(#args),*) })
         }
+    }
+
+    fn append_fstring_part(
+        &mut self,
+        part: &FStringPart,
+        template: &mut String,
+        args: &mut Vec<syn::Expr>,
+    ) -> Result<()> {
+        match part {
+            FStringPart::Literal(s) => {
+                for ch in s.chars() {
+                    match ch {
+                        '{' => template.push_str("{{"),
+                        '}' => template.push_str("}}"),
+                        _ => template.push(ch),
+                    }
+                }
+            }
+            FStringPart::Expr(expr) => {
+                let (placeholder, final_arg) = self.convert_fstring_expr_part(expr)?;
+                template.push_str(&placeholder);
+                args.push(final_arg);
+            }
+        }
+        Ok(())
+    }
+
+    fn convert_fstring_expr_part(&mut self, expr: &HirExpr) -> Result<(String, syn::Expr)> {
+        let (inner_expr, format_spec) =
+            crate::hir::fstring_format::unwrap_fstring_format_spec(expr);
+        let arg_expr = inner_expr.to_rust_expr(self.ctx)?;
+
+        if let Some(spec) = format_spec {
+            let placeholder = crate::hir::fstring_format::translate_python_format_spec(spec)?;
+            return Ok((placeholder, arg_expr));
+        }
+
+        let is_argparse_option = self.fstring_is_argparse_option(inner_expr);
+        let is_pathbuf = self.fstring_is_pathbuf(inner_expr);
+        let final_arg = if is_argparse_option {
+            parse_quote! {
+                {
+                    match &#arg_expr {
+                        Some(v) => format!("{}", v),
+                        None => "None".to_string(),
+                    }
+                }
+            }
+        } else if is_pathbuf {
+            parse_quote! { #arg_expr.display() }
+        } else {
+            arg_expr
+        };
+
+        let placeholder = if is_argparse_option || is_pathbuf {
+            "{}".to_string()
+        } else if self.fstring_needs_debug_fmt(inner_expr) {
+            "{:?}".to_string()
+        } else {
+            "{}".to_string()
+        };
+        Ok((placeholder, final_arg))
     }
 
     fn fstring_is_argparse_option(&self, expr: &HirExpr) -> bool {
@@ -467,102 +490,75 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         body: &HirExpr,
         orelse: &HirExpr,
     ) -> Result<syn::Expr> {
-        // DEPYLER-0377: Simplify `x if x else default` pattern
-        // Python: `args.include if args.include else []` (check if list is non-empty)
-        // Rust: Just `args.include` (clap initializes Vec to empty, so redundant check)
-        // This pattern is common with argparse + Vec/Option fields
         if test == body {
-            // Pattern: `x if x else y` → just use `x` (the condition is redundant)
-            // This avoids type errors where Vec/Option can't be used as bool
             return body.to_rust_expr(self.ctx);
         }
-
-        // DEPYLER-1071: Handle Option variable ternary with method call on Option
-        // Pattern: `option_var.method() if option_var else default`
-        // Python: `m.group(0) if m else None` where m = re.search(...)
-        // Rust: `if let Some(ref m_val) = m { Some(m_val.group(0)) } else { None }`
         if let HirExpr::Var(var_name) = test {
-            let is_option_var = self.is_option_variable(var_name);
-            if is_option_var {
-                // Check if body uses this variable in a method call
-                if self.body_uses_option_var_method(body, var_name) {
-                    return self.generate_option_if_let_expr(var_name, body, orelse);
-                }
+            if self.is_option_variable(var_name) && self.body_uses_option_var_method(body, var_name)
+            {
+                return self.generate_option_if_let_expr(var_name, body, orelse);
             }
         }
 
-        let mut test_expr = test.to_rust_expr(self.ctx)?;
+        let test_expr =
+            Self::apply_truthiness_conversion(test, test.to_rust_expr(self.ctx)?, self.ctx);
         let body_expr = body.to_rust_expr(self.ctx)?;
         let orelse_expr = orelse.to_rust_expr(self.ctx)?;
+        Ok(self.unify_ifexpr_branches(test_expr, body, body_expr, orelse, orelse_expr))
+    }
 
-        // DEPYLER-0377: Apply Python truthiness conversion to ternary expressions
-        // Python: `val if val else default` where val is String/List/Dict/Set/Optional/Int/Float
-        // Without conversion: `if val` fails (expected bool, found Vec/String/etc)
-        // With conversion: `if !val.is_empty()` / `if val.is_some()` / `if val != 0`
-        test_expr = Self::apply_truthiness_conversion(test, test_expr, self.ctx);
-
-        // DEPYLER-0544: Detect File vs Stdout type mismatch
-        // Python: `open(path, "w") if path else sys.stdout`
-        // Rust: Needs Box<dyn Write> to unify File and Stdout types
-        let body_is_file = self.is_file_creating_expr(body);
-        let orelse_is_stdout = self.is_stdout_expr(orelse);
-        let orelse_is_file = self.is_file_creating_expr(orelse);
-        let body_is_stdout = self.is_stdout_expr(body);
-
-        if (body_is_file && orelse_is_stdout) || (body_is_stdout && orelse_is_file) {
-            // Wrap both sides in Box::new() for trait object unification
-            return Ok(parse_quote! {
+    fn unify_ifexpr_branches(
+        &self,
+        test_expr: syn::Expr,
+        body: &HirExpr,
+        body_expr: syn::Expr,
+        orelse: &HirExpr,
+        orelse_expr: syn::Expr,
+    ) -> syn::Expr {
+        let file_stdout_mix = (self.is_file_creating_expr(body) && self.is_stdout_expr(orelse))
+            || (self.is_stdout_expr(body) && self.is_file_creating_expr(orelse));
+        if file_stdout_mix {
+            return parse_quote! {
                 if #test_expr { Box::new(#body_expr) as Box<dyn std::io::Write> } else { Box::new(#orelse_expr) }
-            });
+            };
         }
 
-        // DEPYLER-0927: Type unification for numeric IfExpr branches
-        // When body returns float and orelse is integer literal, coerce orelse to float
-        // Example: `dot / (norm_a * norm_b) if cond else 0` → `... else 0.0`
-        let body_is_float = self.expr_returns_float(body);
-        let body_is_f32 = self.expr_returns_f32(body);
-        let orelse_is_int_literal = matches!(orelse, HirExpr::Literal(Literal::Int(_)));
-
-        if body_is_float && orelse_is_int_literal {
-            if let HirExpr::Literal(Literal::Int(n)) = orelse {
-                let coerced_orelse: syn::Expr = if body_is_f32 {
-                    let float_val = *n as f32;
-                    parse_quote! { #float_val }
-                } else {
-                    let float_val = *n as f64;
-                    parse_quote! { #float_val }
-                };
-                return Ok(parse_quote! {
-                    if #test_expr { #body_expr } else { #coerced_orelse }
-                });
-            }
+        if let Some(coerced) = self.try_coerce_float_ifexpr_orelse(body, orelse) {
+            return parse_quote! { if #test_expr { #body_expr } else { #coerced } };
         }
 
-        // DEPYLER-1085: Value Lifting for DepylerValue/concrete type mismatches
-        // When one branch yields DepylerValue and the other a concrete type,
-        // wrap the concrete branch in DepylerValue to unify types
-        let body_is_depyler_value = self.expr_returns_depyler_value(body);
-        let orelse_is_depyler_value = self.expr_returns_depyler_value(orelse);
-
-        if body_is_depyler_value && !orelse_is_depyler_value {
-            // Body is DepylerValue, orelse is concrete - lift orelse
-            let lifted_orelse = self.lift_to_depyler_value(orelse, orelse_expr);
-            return Ok(parse_quote! {
-                if #test_expr { #body_expr } else { #lifted_orelse }
-            });
+        let body_is_dv = self.expr_returns_depyler_value(body);
+        let orelse_is_dv = self.expr_returns_depyler_value(orelse);
+        if body_is_dv && !orelse_is_dv {
+            let lifted = self.lift_to_depyler_value(orelse, orelse_expr);
+            return parse_quote! { if #test_expr { #body_expr } else { #lifted } };
+        }
+        if !body_is_dv && orelse_is_dv {
+            let lifted = self.lift_to_depyler_value(body, body_expr);
+            return parse_quote! { if #test_expr { #lifted } else { #orelse_expr } };
         }
 
-        if !body_is_depyler_value && orelse_is_depyler_value {
-            // Orelse is DepylerValue, body is concrete - lift body
-            let lifted_body = self.lift_to_depyler_value(body, body_expr);
-            return Ok(parse_quote! {
-                if #test_expr { #lifted_body } else { #orelse_expr }
-            });
-        }
+        parse_quote! { if #test_expr { #body_expr } else { #orelse_expr } }
+    }
 
-        Ok(parse_quote! {
-            if #test_expr { #body_expr } else { #orelse_expr }
-        })
+    fn try_coerce_float_ifexpr_orelse(
+        &self,
+        body: &HirExpr,
+        orelse: &HirExpr,
+    ) -> Option<syn::Expr> {
+        let HirExpr::Literal(Literal::Int(n)) = orelse else {
+            return None;
+        };
+        if !self.expr_returns_float(body) {
+            return None;
+        }
+        if self.expr_returns_f32(body) {
+            let val = *n as f32;
+            Some(parse_quote! { #val })
+        } else {
+            let val = *n as f64;
+            Some(parse_quote! { #val })
+        }
     }
     /// DEPYLER-1071: Generate `if let Some(ref val) = option_var { body } else { orelse }`
     /// with the option variable replaced by the unwrapped val in the body
@@ -640,75 +636,44 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         cond_expr: syn::Expr,
         ctx: &CodeGenContext,
     ) -> syn::Expr {
-        // Check if this is a variable reference that needs truthiness conversion
-        if let HirExpr::Var(var_name) = condition {
-            if let Some(var_type) = ctx.var_types.get(var_name) {
-                match var_type {
-                    // Already boolean - no conversion needed
-                    Type::Bool => return cond_expr,
-
-                    // String/List/Dict/Set - check if empty
-                    Type::String | Type::List(_) | Type::Dict(_, _) | Type::Set(_) => {
-                        return parse_quote! { !#cond_expr.is_empty() };
-                    }
-
-                    // Optional - check if Some
-                    Type::Optional(_) => {
-                        return parse_quote! { #cond_expr.is_some() };
-                    }
-
-                    // Numeric types - check if non-zero
-                    Type::Int => {
-                        return parse_quote! { #cond_expr != 0 };
-                    }
-                    Type::Float => {
-                        return parse_quote! { #cond_expr != 0.0 };
-                    }
-
-                    // DEPYLER-1071: Custom types that are collections
-                    Type::Custom(type_name) => {
-                        if is_collection_type_name(type_name) {
-                            return parse_quote! { !#cond_expr.is_empty() };
-                        }
-                        // Fall through to heuristics
-                    }
-
-                    // DEPYLER-1071: Generic types that are collections
-                    Type::Generic { base, .. } => {
-                        if is_collection_generic_base(base) {
-                            return parse_quote! { !#cond_expr.is_empty() };
-                        }
-                        // Fall through to heuristics
-                    }
-
-                    // Unknown - fall through to heuristics
-                    Type::Unknown => {}
-
-                    // Other types - fall through to heuristics
-                    _ => {}
-                }
-            }
-
-            // DEPYLER-1071: Heuristic fallback for common string variable names
-            if is_string_var_name(var_name) {
-                return parse_quote! { !#cond_expr.is_empty() };
-            }
-
-            // DEPYLER-1071: Heuristic fallback for common collection variable names
-            if is_collection_var_name(var_name) {
-                return parse_quote! { !#cond_expr.is_empty() };
-            }
-
-            // DEPYLER-1071: Heuristic fallback for common Option variable names
-            // This handles regex match results and other optional values
-            // Pattern: `if m:` where m is a regex match result (Option<Match>)
-            if is_option_var_name(var_name) {
-                return parse_quote! { #cond_expr.is_some() };
+        let HirExpr::Var(var_name) = condition else {
+            return cond_expr;
+        };
+        if let Some(var_type) = ctx.var_types.get(var_name) {
+            if let Some(converted) = Self::truthiness_for_type(var_type, &cond_expr) {
+                return converted;
             }
         }
+        Self::truthiness_for_var_name(var_name, cond_expr)
+    }
 
-        // Not a variable or no type info - use as-is
-        cond_expr
+    fn truthiness_for_type(var_type: &Type, cond_expr: &syn::Expr) -> Option<syn::Expr> {
+        match var_type {
+            Type::Bool => Some(cond_expr.clone()),
+            Type::String | Type::List(_) | Type::Dict(_, _) | Type::Set(_) => {
+                Some(parse_quote! { !#cond_expr.is_empty() })
+            }
+            Type::Optional(_) => Some(parse_quote! { #cond_expr.is_some() }),
+            Type::Int => Some(parse_quote! { #cond_expr != 0 }),
+            Type::Float => Some(parse_quote! { #cond_expr != 0.0 }),
+            Type::Custom(type_name) if is_collection_type_name(type_name) => {
+                Some(parse_quote! { !#cond_expr.is_empty() })
+            }
+            Type::Generic { base, .. } if is_collection_generic_base(base) => {
+                Some(parse_quote! { !#cond_expr.is_empty() })
+            }
+            _ => None,
+        }
+    }
+
+    fn truthiness_for_var_name(var_name: &str, cond_expr: syn::Expr) -> syn::Expr {
+        if is_string_var_name(var_name) || is_collection_var_name(var_name) {
+            parse_quote! { !#cond_expr.is_empty() }
+        } else if is_option_var_name(var_name) {
+            parse_quote! { #cond_expr.is_some() }
+        } else {
+            cond_expr
+        }
     }
 
     pub(crate) fn convert_sort_by_key(
@@ -777,202 +742,153 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         element: &HirExpr,
         generators: &[crate::hir::HirComprehension],
     ) -> Result<syn::Expr> {
-        // Strategy: Simple cases use iterator chains, nested use flat_map
-
         if generators.is_empty() {
             bail!("Generator expression must have at least one generator");
         }
-
-        // Single generator case (simple iterator chain)
         if generators.len() == 1 {
-            let gen = &generators[0];
-            let iter_expr = gen.iter.to_rust_expr(self.ctx)?;
-            let target_pat = self.parse_target_pattern(&gen.target)?;
+            return self.convert_single_generator(element, &generators[0]);
+        }
+        self.convert_nested_generators(element, generators)
+    }
 
-            // DEPYLER-1077: Pre-register char_iter_vars BEFORE converting element expression
-            // This ensures ord(c) knows c is a char when iterating over a string
-            let is_string_iter_precheck = if let HirExpr::Var(var_name) = &*gen.iter {
-                self.ctx
-                    .var_types
-                    .get(var_name)
-                    .map(|ty| matches!(ty, crate::hir::Type::String))
-                    .unwrap_or(false)
-            } else {
-                false
+    fn convert_single_generator(
+        &mut self,
+        element: &HirExpr,
+        gen: &crate::hir::HirComprehension,
+    ) -> Result<syn::Expr> {
+        let iter_expr = gen.iter.to_rust_expr(self.ctx)?;
+        let target_pat = self.parse_target_pattern(&gen.target)?;
+        if self.is_string_var_expr(&gen.iter) {
+            self.ctx.char_iter_vars.insert(gen.target.clone());
+        }
+        let element_expr = element.to_rust_expr(self.ctx)?;
+
+        let mut chain = self.build_generator_iter_chain(gen, iter_expr);
+        chain = Self::apply_zip_tuple_clone(gen, chain);
+        chain = self.apply_generator_filters(gen, &target_pat, chain)?;
+
+        if self.ctx.returns_impl_iterator {
+            Ok(parse_quote! { #chain.map(move |#target_pat| #element_expr) })
+        } else {
+            Ok(parse_quote! { #chain.map(|#target_pat| #element_expr) })
+        }
+    }
+
+    fn is_string_var_expr(&self, expr: &HirExpr) -> bool {
+        matches!(
+            expr,
+            HirExpr::Var(var_name)
+                if matches!(self.ctx.var_types.get(var_name), Some(crate::hir::Type::String))
+        )
+    }
+
+    fn is_csv_reader_var_expr(expr: &HirExpr) -> bool {
+        let HirExpr::Var(var_name) = expr else {
+            return false;
+        };
+        var_name == "reader"
+            || var_name.contains("csv")
+            || var_name.ends_with("_reader")
+            || var_name.starts_with("reader_")
+    }
+
+    fn is_file_iter_var_expr(expr: &HirExpr) -> bool {
+        let HirExpr::Var(var_name) = expr else {
+            return false;
+        };
+        matches!(var_name.as_str(), "f" | "file" | "input" | "output")
+            || var_name.ends_with("_file")
+            || var_name.starts_with("file_")
+    }
+
+    fn build_generator_iter_chain(
+        &mut self,
+        gen: &crate::hir::HirComprehension,
+        iter_expr: syn::Expr,
+    ) -> syn::Expr {
+        if Self::is_csv_reader_var_expr(&gen.iter) {
+            self.ctx.needs_csv = true;
+            return parse_quote! {
+                #iter_expr.deserialize::<std::collections::HashMap<String, String>>().filter_map(|result| result.ok())
             };
-            if is_string_iter_precheck {
+        }
+        if Self::is_file_iter_var_expr(&gen.iter) {
+            self.ctx.needs_bufread = true;
+            return parse_quote! {
+                std::io::BufReader::new(#iter_expr).lines().map(|l| l.unwrap_or_default())
+            };
+        }
+        let iter_expr = if matches!(&*gen.iter, HirExpr::Var(_)) {
+            iter_expr
+        } else {
+            self.wrap_range_in_parens(iter_expr)
+        };
+        if self.is_numpy_array_expr(&gen.iter) {
+            return parse_quote! { #iter_expr.as_slice().iter().cloned() };
+        }
+        if self.is_json_value_iteration(&gen.iter) {
+            return parse_quote! { #iter_expr.as_array().unwrap_or(&vec![]).iter().cloned() };
+        }
+        if matches!(&*gen.iter, HirExpr::Var(_)) {
+            if self.is_string_var_expr(&gen.iter) {
                 self.ctx.char_iter_vars.insert(gen.target.clone());
+                return parse_quote! { #iter_expr.chars() };
             }
+            return parse_quote! { #iter_expr.iter().cloned() };
+        }
+        parse_quote! { #iter_expr.into_iter() }
+    }
 
-            // Now convert element expression (with char_iter_vars populated)
-            let element_expr = element.to_rust_expr(self.ctx)?;
+    fn apply_zip_tuple_clone(gen: &crate::hir::HirComprehension, chain: syn::Expr) -> syn::Expr {
+        let is_zip = matches!(&*gen.iter, HirExpr::Call { func, .. } if func == "zip");
+        if !is_zip || !gen.target.contains(',') {
+            return chain;
+        }
+        let clean = gen.target.trim_start_matches('(').trim_end_matches(')');
+        let vars: Vec<&str> = clean.split(',').map(str::trim).collect();
+        if vars.len() == 2 && !vars[0].is_empty() && !vars[1].is_empty() {
+            let a = syn::Ident::new(vars[0], proc_macro2::Span::call_site());
+            let b = syn::Ident::new(vars[1], proc_macro2::Span::call_site());
+            return parse_quote! { #chain.map(|(#a, #b)| (#a.clone(), #b.clone())) };
+        }
+        chain
+    }
 
-            // DEPYLER-0454: Detect CSV reader variables in generator expressions
-            let is_csv_reader = if let HirExpr::Var(var_name) = &*gen.iter {
-                var_name == "reader"
-                    || var_name.contains("csv")
-                    || var_name.ends_with("_reader")
-                    || var_name.starts_with("reader_")
-            } else {
-                false
-            };
-
-            // DEPYLER-0523: Detect file variables for BufReader wrapping
-            // Same heuristics as stmt_gen.rs for loop file iteration
-            let is_file_iter = if let HirExpr::Var(var_name) = &*gen.iter {
-                var_name == "f"
-                    || var_name == "file"
-                    || var_name == "input"
-                    || var_name == "output"
-                    || var_name.ends_with("_file")
-                    || var_name.starts_with("file_")
-            } else {
-                false
-            };
-
-            // DEPYLER-0511: Wrap ranges in parens before method calls
-            let iter_expr =
-                if !is_csv_reader && !is_file_iter && !matches!(&*gen.iter, HirExpr::Var(_)) {
-                    self.wrap_range_in_parens(iter_expr)
-                } else {
-                    iter_expr
-                };
-
-            // DEPYLER-0307 Fix #10: Use .iter().copied() for borrowed collections
-            // DEPYLER-0454 Extension: Use .deserialize() for CSV readers
-            // DEPYLER-0523: Use BufReader for file iteration
-            // When the iterator is a variable (likely a borrowed parameter like &Vec<i32>),
-            // use .iter().copied() to get owned values instead of references
-            // This prevents type mismatches like `&i32` vs `i32` in generator expressions
-            let mut chain: syn::Expr = if is_csv_reader {
-                // DEPYLER-0454: CSV reader - use deserialize pattern
-                self.ctx.needs_csv = true;
-                parse_quote! { #iter_expr.deserialize::<std::collections::HashMap<String, String>>().filter_map(|result| result.ok()) }
-            } else if is_file_iter {
-                // DEPYLER-0523: File variable - use BufReader for line iteration
-                self.ctx.needs_bufread = true;
-                parse_quote! { std::io::BufReader::new(#iter_expr).lines().map(|l| l.unwrap_or_default()) }
-            } else if self.is_numpy_array_expr(&gen.iter) {
-                // DEPYLER-0575: trueno Vector uses .as_slice().iter()
-                // DEPYLER-0909: Use .cloned() instead of .copied() for compatibility with non-Copy types
-                parse_quote! { #iter_expr.as_slice().iter().cloned() }
-            } else if self.is_json_value_iteration(&gen.iter) {
-                // DEPYLER-0607: JSON Value iteration in generator expression
-                // serde_json::Value doesn't implement IntoIterator, must convert first
-                parse_quote! { #iter_expr.as_array().unwrap_or(&vec![]).iter().cloned() }
-            } else if matches!(&*gen.iter, HirExpr::Var(_)) {
-                // DEPYLER-1077: Check if variable is a string type - strings use .chars()
-                let is_string_type = if let HirExpr::Var(var_name) = &*gen.iter {
-                    self.ctx
-                        .var_types
-                        .get(var_name)
-                        .map(|ty| matches!(ty, crate::hir::Type::String))
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-                if is_string_type {
-                    // DEPYLER-1077: String iteration uses .chars() not .iter()
-                    // Also register target as a char iteration variable for ord() handling
-                    self.ctx.char_iter_vars.insert(gen.target.clone());
-                    parse_quote! { #iter_expr.chars() }
-                } else {
-                    // DEPYLER-0674: Variable iteration - use .cloned() for non-Copy types (String, Vec, etc.)
-                    parse_quote! { #iter_expr.iter().cloned() }
+    fn apply_generator_filters(
+        &mut self,
+        gen: &crate::hir::HirComprehension,
+        target_pat: &syn::Pat,
+        mut chain: syn::Expr,
+    ) -> Result<syn::Expr> {
+        let element_type = match &*gen.iter {
+            HirExpr::Var(iter_var) => self.ctx.var_types.get(iter_var).and_then(|ty| match ty {
+                crate::hir::Type::List(elem) | crate::hir::Type::Set(elem) => {
+                    Some(elem.as_ref().clone())
                 }
-            } else {
-                // Direct expression (ranges, lists, etc.) - use .into_iter()
-                parse_quote! { #iter_expr.into_iter() }
-            };
-
-            // DEPYLER-1079: Check if iterator is a zip() call on reference types
-            // zip() on &Vec produces (&T, &T) tuples that need dereferencing for owned returns
-            // Pattern: (a, b) for (a, b) in zip(list1, list2) where list1/list2 are &Vec
-            let is_zip_call = matches!(&*gen.iter, HirExpr::Call { func, .. } if func == "zip");
-
-            if is_zip_call && gen.target.contains(',') {
-                // Parse target pattern to extract tuple variable names
-                // Target is like "(a, b)" or "a, b" - strip parens and split
-                let target_clean = gen.target.trim_start_matches('(').trim_end_matches(')');
-                let vars: Vec<&str> = target_clean.split(',').map(|s| s.trim()).collect();
-                if vars.len() == 2 && !vars[0].is_empty() && !vars[1].is_empty() {
-                    let a = syn::Ident::new(vars[0], proc_macro2::Span::call_site());
-                    let b = syn::Ident::new(vars[1], proc_macro2::Span::call_site());
-                    // Add map to clone/dereference tuple elements
-                    chain = parse_quote! { #chain.map(|(#a, #b)| (#a.clone(), #b.clone())) };
-                }
-            }
-
-            // DEPYLER-0691: Add filters for each condition
-            // DEPYLER-0820/1074: filter() receives &Item (even after .cloned())
-            // Use |&#target_pat| to destructure the reference, getting owned value
-            // This allows comparisons like x > 0 to work without type errors
-            //
-            // DEPYLER-1074: Register target variable's element type so numeric coercion works
-            // When iterating over List[float], target x is float, so x > 0 should coerce to x > 0.0
-            let element_type = if let HirExpr::Var(iter_var) = &*gen.iter {
-                self.ctx.var_types.get(iter_var).and_then(|ty| match ty {
-                    crate::hir::Type::List(elem) => Some(elem.as_ref().clone()),
-                    crate::hir::Type::Set(elem) => Some(elem.as_ref().clone()),
-                    _ => None,
-                })
-            } else {
-                None
-            };
-
-            // Temporarily register target variable with element type for condition conversion
-            let target_var_name = gen.target.clone();
-            if let Some(ref elem_ty) = element_type {
-                self.ctx.var_types.insert(target_var_name.clone(), elem_ty.clone());
-            }
-
-            // DEPYLER-1076: When function returns impl Iterator, closures need `move`
-            // to take ownership of captured local variables (like min_val, factor, etc.)
-            let needs_move = self.ctx.returns_impl_iterator;
-
-            // DEPYLER-1081: Check if target is a tuple pattern
-            // For tuples like (i, v), using |&(i, v)| causes E0507 for non-Copy elements
-            // Instead, use |(i, v)| which receives references without trying to move
-            let is_tuple_pattern = gen.target.contains(',');
-
-            for cond in &gen.conditions {
-                let cond_expr = cond.to_rust_expr(self.ctx)?;
-                if is_tuple_pattern {
-                    // DEPYLER-1081: Tuple patterns - use |(a, b)| to avoid move out of shared ref
-                    // Rust's match ergonomics will handle &(A, B) with |(a, b)| pattern
-                    if needs_move {
-                        chain = parse_quote! { #chain.filter(move |#target_pat| #cond_expr) };
-                    } else {
-                        chain = parse_quote! { #chain.filter(|#target_pat| #cond_expr) };
-                    }
-                } else if needs_move {
-                    chain = parse_quote! { #chain.filter(move |&#target_pat| #cond_expr) };
-                } else {
-                    chain = parse_quote! { #chain.filter(|&#target_pat| #cond_expr) };
-                }
-            }
-
-            // Remove the transient target variable after use
-            if element_type.is_some() {
-                self.ctx.var_types.remove(&target_var_name);
-            }
-
-            // Add the map transformation
-            // DEPYLER-1076: Use move when returning impl Iterator
-            if needs_move {
-                chain = parse_quote! { #chain.map(move |#target_pat| #element_expr) };
-            } else {
-                chain = parse_quote! { #chain.map(|#target_pat| #element_expr) };
-            }
-
-            return Ok(chain);
+                _ => None,
+            }),
+            _ => None,
+        };
+        if let Some(ref elem_ty) = element_type {
+            self.ctx.var_types.insert(gen.target.clone(), elem_ty.clone());
         }
 
-        // Multiple generators case (nested iteration with flat_map)
-        // Pattern: (x + y for x in range(3) for y in range(3))
-        // Becomes: (0..3).flat_map(|x| (0..3).map(move |y| x + y))
+        let needs_move = self.ctx.returns_impl_iterator;
+        let is_tuple = gen.target.contains(',');
+        for cond in &gen.conditions {
+            let cond_expr = cond.to_rust_expr(self.ctx)?;
+            chain = match (is_tuple, needs_move) {
+                (true, true) => parse_quote! { #chain.filter(move |#target_pat| #cond_expr) },
+                (true, false) => parse_quote! { #chain.filter(|#target_pat| #cond_expr) },
+                (false, true) => parse_quote! { #chain.filter(move |&#target_pat| #cond_expr) },
+                (false, false) => parse_quote! { #chain.filter(|&#target_pat| #cond_expr) },
+            };
+        }
 
-        self.convert_nested_generators(element, generators)
+        if element_type.is_some() {
+            self.ctx.var_types.remove(&gen.target);
+        }
+        Ok(chain)
     }
 
     pub(crate) fn convert_nested_generators(
