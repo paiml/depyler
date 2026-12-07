@@ -142,9 +142,9 @@ run_latest_case() {
     view_rc=0
   fi
 
-  mkdir -p "$stub_bin"
-  : > "$log_file"
-  install -m 0755 /dev/stdin "$stub_bin/gh" <<'EOF'
+  mkdir -p "$stub_bin" || { printf 'FAIL latest-case [%s]: mkdir failed\n' "$label" >&2; return 1; }
+  : > "$log_file" || { printf 'FAIL latest-case [%s]: log init failed\n' "$label" >&2; return 1; }
+  install -m 0755 /dev/stdin "$stub_bin/gh" <<'EOF' || { printf 'FAIL latest-case [%s]: install gh stub failed\n' "$label" >&2; return 1; }
 #!/usr/bin/env bash
 case "${2:-}" in
   list) printf '%s' "$STUB_RELEASED" ;;
@@ -180,30 +180,31 @@ run_r283_case() {
   local origin_dir="$case_dir/origin.git"
   local work_dir="$case_dir/work"
   local stub_bin="$case_dir/bin"
-  mkdir -p "$origin_dir" "$stub_bin"
+  mkdir -p "$origin_dir" "$stub_bin" || { printf 'FAIL r283-case [%s]: mkdir failed\n' "$label" >&2; return 1; }
 
-  git init --bare -b main "$origin_dir" >/dev/null 2>&1
-  git clone "$origin_dir" "$work_dir" >/dev/null 2>&1
-  git -C "$work_dir" config user.email 'test@example.com'
-  git -C "$work_dir" config user.name 'test'
-  printf 'v1\n' > "$work_dir/f.txt"
-  git -C "$work_dir" add f.txt
-  git -C "$work_dir" commit -m 'init' >/dev/null 2>&1
-  git -C "$work_dir" push origin main >/dev/null 2>&1
+  git init --bare "$origin_dir" >/dev/null 2>&1 || { printf 'FAIL r283-case [%s]: git init --bare failed\n' "$label" >&2; return 1; }
+  git -C "$origin_dir" symbolic-ref HEAD refs/heads/main || { printf 'FAIL r283-case [%s]: symbolic-ref failed\n' "$label" >&2; return 1; }
+  git clone "$origin_dir" "$work_dir" >/dev/null 2>&1 || { printf 'FAIL r283-case [%s]: git clone failed\n' "$label" >&2; return 1; }
+  git -C "$work_dir" config user.email 'test@example.com' || { printf 'FAIL r283-case [%s]: git config email failed\n' "$label" >&2; return 1; }
+  git -C "$work_dir" config user.name 'test' || { printf 'FAIL r283-case [%s]: git config name failed\n' "$label" >&2; return 1; }
+  printf 'v1\n' > "$work_dir/f.txt" || { printf 'FAIL r283-case [%s]: write f.txt failed\n' "$label" >&2; return 1; }
+  git -C "$work_dir" add f.txt || { printf 'FAIL r283-case [%s]: git add failed\n' "$label" >&2; return 1; }
+  git -C "$work_dir" commit -m 'init' >/dev/null 2>&1 || { printf 'FAIL r283-case [%s]: git commit failed\n' "$label" >&2; return 1; }
+  git -C "$work_dir" push origin HEAD:refs/heads/main >/dev/null 2>&1 || { printf 'FAIL r283-case [%s]: git push main failed\n' "$label" >&2; return 1; }
 
   if [[ "$is_ancestor" == 'no' ]]; then
-    git -C "$work_dir" checkout -b side >/dev/null 2>&1
-    printf 'side\n' > "$work_dir/side.txt"
-    git -C "$work_dir" add side.txt
-    git -C "$work_dir" commit -m 'unmerged' >/dev/null 2>&1
+    git -C "$work_dir" checkout -b side >/dev/null 2>&1 || { printf 'FAIL r283-case [%s]: checkout side failed\n' "$label" >&2; return 1; }
+    printf 'side\n' > "$work_dir/side.txt" || { printf 'FAIL r283-case [%s]: write side.txt failed\n' "$label" >&2; return 1; }
+    git -C "$work_dir" add side.txt || { printf 'FAIL r283-case [%s]: git add side failed\n' "$label" >&2; return 1; }
+    git -C "$work_dir" commit -m 'unmerged' >/dev/null 2>&1 || { printf 'FAIL r283-case [%s]: git commit side failed\n' "$label" >&2; return 1; }
   fi
 
   local tag_sha=''
-  tag_sha="$(git -C "$work_dir" rev-parse HEAD)"
+  tag_sha="$(git -C "$work_dir" rev-parse HEAD)" || { printf 'FAIL r283-case [%s]: rev-parse HEAD failed\n' "$label" >&2; return 1; }
   local runs_payload="${ci_runs_json//__SHA__/$tag_sha}"
   local checks_payload="${gate_checks_json//__SHA__/$tag_sha}"
 
-  install -m 0755 /dev/stdin "$stub_bin/gh" <<'EOF'
+  install -m 0755 /dev/stdin "$stub_bin/gh" <<'EOF' || { printf 'FAIL r283-case [%s]: install gh stub failed\n' "$label" >&2; return 1; }
 #!/usr/bin/env bash
 set -euo pipefail
 case "$*" in
@@ -364,6 +365,30 @@ verify_workflow() {
       fail_count=$((fail_count+1))
     fi
   fi
+
+  # 3b. Synthetic crates/depyler/Cargo.toml version cases (matching WS_VER)
+  local ver_case=''
+  for ver_case in \
+    'crate-mismatch:version = "0.0.1":1' \
+    'crate-inline-workspace:version = { workspace = true }:0' \
+    'crate-missing-version:# no version key:1'; do
+    local vc_name="${ver_case%%:*}"
+    local vc_rest="${ver_case#*:}"
+    local vc_line="${vc_rest%:*}"
+    local vc_exp="${vc_rest##*:}"
+    local vc_dir="$WORK_TMP/ver-$vc_name"
+    local vc_out="$vc_dir/gh_out"
+    mkdir -p "$vc_dir/crates/depyler" || { fail_count=$((fail_count+1)); continue; }
+    printf '[workspace.package]\nversion = "4.1.3"\n' > "$vc_dir/Cargo.toml"
+    printf '[package]\nname = "depyler"\n%s\n' "$vc_line" > "$vc_dir/crates/depyler/Cargo.toml"
+    : > "$vc_out"
+    local vc_rc=0
+    if run_version_step "$vc_dir" "$ver_sh" '4.1.3' "$vc_out"; then vc_rc=0; else vc_rc=1; fi
+    if [ "$vc_rc" -ne "$vc_exp" ]; then
+      printf 'FAIL version-crate [%s]: expected rc=%d, got rc=%d\n' "$vc_name" "$vc_exp" "$vc_rc" >&2
+      fail_count=$((fail_count+1))
+    fi
+  done
 
   # 4. DP-5 Latest step tests
   local nl=$'\n'

@@ -163,7 +163,11 @@ jobs:
               print "WORKSPACE"
               exit
             }
-            in_pkg && /^version[[:space:]]*=/ {
+            in_pkg && /^version[[:space:]]*=[[:space:]]*\{[^}]*workspace[[:space:]]*=[[:space:]]*true[^}]*\}/ {
+              print "WORKSPACE"
+              exit
+            }
+            in_pkg && /^version[[:space:]]*=[[:space:]]*"/ {
               line = $0
               sub(/^version[[:space:]]*=[[:space:]]*"/, "", line)
               sub(/".*/, "", line)
@@ -171,6 +175,10 @@ jobs:
               exit
             }
           ' crates/depyler/Cargo.toml)"
+          if [ -z "$CRATE_VER" ]; then
+            echo "::error::crates/depyler/Cargo.toml [package] has no explicit or workspace version"
+            exit 1
+          fi
           if [ "$CRATE_VER" != "WORKSPACE" ] && [ "$CRATE_VER" != "$TAG_VER" ]; then
             echo "::error::crates/depyler/Cargo.toml version '$CRATE_VER' != tag version $TAG_VER"
             exit 1
