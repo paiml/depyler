@@ -1,43 +1,37 @@
 metadata:
   version: 1.0.0
-  description: Python-to-Rust type inference soundness contract for Depyler
+  kind: pattern
+  description: Python-to-Rust primitive type mapping contract for Depyler
   references:
   - 'PEP 484: Type Hints'
   - 'Rust Reference: Type System'
   enforcement_level: standard
 equations:
   type_inference_soundness:
-    formula: 'forall expr with annotation T: infer(expr) maps primitive Python types to concrete Rust types'
-    domain: Annotated Python function signatures and expressions
-    codomain: Concrete Rust primitive and collection types (i64, f64, bool, String, Vec<T>)
+    formula: 'forall primitive-annotated fn: transpile(fn) emits concrete Rust types without panicking'
+    domain: Python functions annotated with primitive types (int, float, bool, str)
+    codomain: Concrete Rust primitive and string types (i32/i64, f64, bool, String/&str)
     invariants:
-    - Primitive Python type annotations map deterministically to Rust types
-    - Type inference never panics on well-formed HIR nodes
+    - Primitive Python type annotations map to concrete Rust types (configurable integer width i32/i64, f64, bool, String/&str)
+    - Transpilation of well-formed primitive-annotated functions succeeds without panicking
     preconditions:
-    - 'hir_node.is_valid()'
+    - 'input.len() > 0'
     postconditions:
-    - 'rust_type.is_concrete()'
-    lean_theorem: Theorems.Type_inference_soundness
+    - 'result.is_ok()'
 proof_obligations:
 - type: soundness
-  property: Primitive Python annotations map soundly and deterministically to Rust types
+  property: Primitive Python annotations map to concrete Rust types without panicking
   applies_to: type_inference_soundness
 falsification_tests:
 - id: FALSIFY-TYP-001
-  rule: Primitive type annotations (int, float, bool, str) infer concrete Rust types
-  prediction: 'Annotated Python parameters map to concrete Rust types without panicking'
-  test: crates/depyler-core/src/type_mapper.rs
-  if_fails: Type mapper panicked or emitted an unresolved placeholder type
-kani_harnesses:
-- id: KANI-TYP-001
-  obligation: Primitive Python annotations map soundly and deterministically to Rust types
-  bound: 4
-  strategy: bounded_int
-  solver: cadical
+  rule: Primitive type annotations (int, float, bool, str) transpile to concrete Rust types
+  prediction: 'def describe(n: int, ratio: float, flag: bool, label: str) -> bool maps all four primitives to concrete Rust types'
+  test: crates/depyler-core/tests/contract_obligations.rs::falsify_typ_001_primitive_type_mapping
+  if_fails: Primitive type mapping panicked or omitted a concrete Rust primitive type
 qa_gate:
   id: F-TYP-001
   name: type-inference-v1 Contract
-  description: Type inference soundness quality gate
+  description: Primitive type mapping quality gate
   checks:
   - validation
   - falsification

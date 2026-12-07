@@ -1195,6 +1195,7 @@ coverage-fast-clean: ## Clean fast coverage artifacts
 contracts: ## Validate provable contracts and obligation bindings (pv >= 0.76)
 	@command -v pv >/dev/null 2>&1 || { echo "ERROR: pv not installed (install provable-contracts-cli >= 0.76)" >&2; exit 1; }
 	@pv lint --help 2>&1 | awk 'BEGIN { ok = 0 } /Usage: pv lint/ { ok = 1; exit } END { exit (ok ? 0 : 1) }' || { echo "ERROR: pv must be provable-contracts-cli >= 0.76 (not pipe viewer)" >&2; exit 1; }
+	@pv obligations --help 2>&1 | awk 'BEGIN { ok = 0 } /Usage: pv obligations/ { ok = 1; exit } END { exit (ok ? 0 : 1) }' || { echo "ERROR: pv must support obligations subcommand (>= 0.76)" >&2; exit 1; }
 	@pv --version 2>&1 | awk 'BEGIN { ok = 0 } { if (match($$0, /[0-9]+\.[0-9]+/)) { split(substr($$0, RSTART, RLENGTH), v, "."); if (v[1] + 0 > 0 || v[2] + 0 >= 76) ok = 1; exit } } END { exit (ok ? 0 : 1) }' || { echo "ERROR: pv must be provable-contracts-cli >= 0.76" >&2; exit 1; }
 	@test -d contracts || { echo "ERROR: contracts/ directory not found" >&2; exit 1; }
 	@pv lint contracts
