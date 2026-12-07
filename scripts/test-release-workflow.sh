@@ -123,7 +123,7 @@ run_version_step() {
   local script_file="$2"
   local candidate_ver="$3"
   local out_file="$4"
-  env -C "$repo_root" TAG_VER="$candidate_ver" GITHUB_OUTPUT="$out_file" bash "$script_file" >/dev/null 2>&1
+  (cd "$repo_root" && TAG_VER="$candidate_ver" GITHUB_OUTPUT="$out_file" bash "$script_file") >/dev/null 2>&1
 }
 
 run_latest_case() {
@@ -234,21 +234,37 @@ check_static_hygiene() {
   awk '
     BEGIN {
       bad_gate = 0; bad_cargo = 0; bad_ubuntu = 0
-      has_checkout = 0; has_depth = 0
+      in_checkout = 0; checkout_count = 0; bad_checkout = 0; step_depth = 0
+    }
+    function finish_checkout() {
+      if (in_checkout) {
+        if (!step_depth) bad_checkout = 1
+        in_checkout = 0
+        step_depth = 0
+      }
     }
     /^[[:space:]]*#/ { next }
-    /actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1/ { has_checkout = 1 }
-    /fetch-depth:[[:space:]]*0/ { has_depth = 1 }
+    /^[[:space:]]*-[[:space:]]+/ { finish_checkout() }
+    /uses:[[:space:]]*actions\/checkout@/ {
+      checkout_count++
+      if ($0 !~ /actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1/) {
+        bad_checkout = 1
+      } else {
+        in_checkout = 1
+        step_depth = 0
+      }
+    }
+    in_checkout && /fetch-depth:[[:space:]]*0([[:space:]]|#|$)/ { step_depth = 1 }
     /clean-room-gate\.yml/ { bad_gate = 1 }
     /cargo[[:space:]]+(publish|package)/ { bad_cargo = 1 }
     /ubuntu-latest/ { bad_ubuntu = 1 }
     END {
+      finish_checkout()
       rc = 0
       if (bad_gate) { print "FAIL static: deleted clean-room-gate.yml reference found" > "/dev/stderr"; rc = 1 }
       if (bad_cargo) { print "FAIL static: cargo publish/package forbidden in tag release workflow (R311b F4 / infra#2776)" > "/dev/stderr"; rc = 1 }
       if (bad_ubuntu) { print "FAIL static: ubuntu-latest runner is forbidden" > "/dev/stderr"; rc = 1 }
-      if (!has_checkout) { print "FAIL static: actions/checkout not pinned to v7.0.1 SHA" > "/dev/stderr"; rc = 1 }
-      if (!has_depth) { print "FAIL static: checkout missing fetch-depth: 0" > "/dev/stderr"; rc = 1 }
+      if (checkout_count < 1 || bad_checkout) { print "FAIL static: every actions/checkout step must be pinned to v7.0.1 SHA with fetch-depth: 0 in the same step" > "/dev/stderr"; rc = 1 }
       exit rc
     }
   ' "$wf"
@@ -369,6 +385,8 @@ verify_workflow() {
   # 3b. Synthetic crates/depyler/Cargo.toml version cases (matching WS_VER)
   local ver_case=''
   for ver_case in \
+    'crate-explicit-match:version = "4.1.3":0' \
+    'crate-workspace-dot:version.workspace = true:0' \
     'crate-mismatch:version = "0.0.1":1' \
     'crate-inline-workspace:version = { workspace = true }:0' \
     'crate-missing-version:# no version key:1'; do
@@ -471,8 +489,8 @@ run_self_test() {
     printf 'PASS self-test [mutant-allow-prerelease]: killed (exit %d)\n' "$rc"
   fi
 
-  # Mutant 3: inject cargo package step (R311b F4 violation)
-  sed '$a\      - run: cargo package --locked' "$real_wf" > "$mut_tmp/mut-cargo-pkg.yml"
+  # Mutant 3: inject cargo package step (R311b F4 violation, portable without GNU sed)
+  { cat "$real_wf"; printf '\n      - run: cargo package --locked\n'; } > "$mut_tmp/mut-cargo-pkg.yml"
   rc=0
   if bash "$0" --workflow "$mut_tmp/mut-cargo-pkg.yml" --repo-root "$repo_root" >/dev/null 2>&1; then
     rc=0

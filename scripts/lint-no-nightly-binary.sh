@@ -58,29 +58,30 @@ scan_file() {
       if (low ~ /^[ \t]*#/) {
         return
       }
-      if (low ~ /(^|[ \t{,"\047_])(tag_name|automatic_release_tag|tag)["\047]?[ \t]*[:=][ \t]*["\047]?nightly([-_.$"\047 \t#,}]|$)/ ||
-          low ~ /git[ \t]+tag[ \t](.*[ \t])?["\047]?nightly([-_.$"\047 \t]|$)/) {
+      if (low ~ /(^|[ \t{,"\047_])(tag_name|automatic_release_tag|tag)["\047]?[ \t]*[:=][ \t]*["\047]?nightly([-_.$"\047 \t#,};)|&]|$)/ ||
+          low ~ /git[ \t]+tag[ \t](.*[ \t])?["\047]?nightly([-_.$"\047 \t;)|&]|$)/) {
         printf "FAIL %s:%d: nightly release tag_name is banned (R297)\n", file, ln > "/dev/stderr"
         bad = 1
       }
       # Release prose (--notes/--title) may say "nightly"; a tag argument may not.
       args = low
       gsub(/[ \t](--notes-file|--notes|--title|-f|-n|-t)[ \t=]+("[^"]*"|\047[^\047]*\047|[^ \t]+)/, " ", args)
-      if (args ~ /gh[ \t]+release[ \t]+(create|upload|edit|delete)[ \t](.*[ \t])?["\047]?nightly([-_.$"\047 \t]|$)/) {
+      if (args ~ /gh[ \t]+release[ \t]+(create|upload|edit|delete)[ \t](.*[ \t])?["\047]?nightly([-_.$"\047 \t;)|&]|$)/) {
         printf "FAIL %s:%d: nightly binary gh release command is banned (R297)\n", file, ln > "/dev/stderr"
         bad = 1
       }
-      if (low ~ /releases\/(tags|download)\/nightly([-_.\/"\047 \t]|$)/) {
+      if (low ~ /releases\/(tags|download)\/nightly([-_.\/"\047 \t;)|&]|$)/) {
         printf "FAIL %s:%d: nightly release URL/API path is banned (R297)\n", file, ln > "/dev/stderr"
         bad = 1
       }
-      if (low ~ /(refs\/tags\/nightly|git\/refs?\/tags\/nightly)([\/"\047 \t\^\{]|$)/) {
+      if (low ~ /(refs\/tags\/nightly|git\/refs?\/tags\/nightly)([\/"\047 \t\^\{;)|&]|$)/) {
         printf "FAIL %s:%d: nightly git tag ref manipulation is banned (R297)\n", file, ln > "/dev/stderr"
         bad = 1
       }
-      # Upstream Rust toolchain archives are not our binaries.
+      # Upstream Rust toolchain archives and rustup toolchain paths are not our binaries.
       names = low
       gsub(/(^|[\/ \t"\047=])(rust|rustc|cargo|rust-std|clippy|rustfmt|miri)-nightly-(x86_64|aarch64)-(unknown|apple|pc)-/, " -", names)
+      gsub(/toolchains\/nightly-(x86_64|aarch64)-(unknown|apple|pc)-/, "toolchains/ok-", names)
       if (low !~ /^[ \t]*(restore-)?keys?:/ && names ~ /(-|\/)nightly-(linux|darwin|macos|windows|x86_64|aarch64)/) {
         printf "FAIL %s:%d: nightly binary artifact naming is banned (R297)\n", file, ln > "/dev/stderr"
         bad = 1
@@ -166,10 +167,10 @@ scan_root() {
   fi
 
   if [ -d "$scripts_dir" ]; then
+    local self_exact="$scripts_dir/$SELF_BASENAME"
     while IFS= read -r f; do
       [ -n "$f" ] || continue
-      base="${f##*/}"
-      if [[ "$base" == "$SELF_BASENAME" ]]; then
+      if [[ "$f" == "$self_exact" ]]; then
         continue
       fi
       script_scanned=$((script_scanned+1))
@@ -375,6 +376,26 @@ EOF
   printf '  - run: |\n      gh release create \\\n        nightly artifacts/*\n' \
     > "$SELF_TEST_TMP/cont/.github/workflows/r.yml"
   assert_case 'backslash-continued-gh-release-nightly' 1 "$SELF_TEST_TMP/cont"
+
+  # 30. Shell terminators after nightly (; and )) -> exit 1
+  mkdir -p "$SELF_TEST_TMP/semi/.github/workflows"
+  printf '  - run: gh release delete nightly; true\n' > "$SELF_TEST_TMP/semi/.github/workflows/r.yml"
+  assert_case 'shell-terminator-semicolon' 1 "$SELF_TEST_TMP/semi"
+  mkdir -p "$SELF_TEST_TMP/subsh/.github/workflows"
+  printf '  - run: (gh release delete nightly)\n' > "$SELF_TEST_TMP/subsh/.github/workflows/r.yml"
+  assert_case 'shell-terminator-subshell' 1 "$SELF_TEST_TMP/subsh"
+
+  # 31. Rustup nightly toolchain path -> exit 0
+  mkdir -p "$SELF_TEST_TMP/rustup/.github/workflows"
+  printf '  - run: export PATH="$HOME/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/bin:$PATH"\n' \
+    > "$SELF_TEST_TMP/rustup/.github/workflows/r.yml"
+  assert_case 'rustup-toolchain-path-pass' 0 "$SELF_TEST_TMP/rustup"
+
+  # 32. Subdirectory script sharing self basename is NOT exempt -> exit 1
+  mkdir -p "$SELF_TEST_TMP/subself/.github/workflows" "$SELF_TEST_TMP/subself/scripts/sub"
+  printf 'name: ok\n' > "$SELF_TEST_TMP/subself/.github/workflows/ci.yml"
+  printf 'gh release create nightly\n' > "$SELF_TEST_TMP/subself/scripts/sub/$SELF_BASENAME"
+  assert_case 'subdir-same-basename-not-exempt' 1 "$SELF_TEST_TMP/subself"
 
   cleanup_self_test
   trap - EXIT
