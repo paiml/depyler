@@ -1,6 +1,6 @@
 # Depyler Makefile - Comprehensive Testing Infrastructure
 # Following NASA/SQLite reliability standards
-.PHONY: all build test test-full test-rust test-frontend test-fast test-comprehensive test-fixtures test-property test-compilation test-semantic validate quality-gate coverage coverage-summary coverage-open coverage-check coverage-ci coverage-clean clean-coverage clean-test mutants mutants-quick mutants-check mutants-report lint lint-rust lint-frontend clippy fmt format fmt-check fmt-fix fmt-rust fmt-frontend fmt-docs check bench install-deps help profile profile-transpiler profile-tests profile-cargo-toml book-test book-test-fast book-build book-serve book-clean book-validate book-check validate-makefiles lint-scripts bashrs-report
+.PHONY: all build test test-full test-rust test-frontend test-fast test-comprehensive test-fixtures test-property test-compilation test-semantic validate quality-gate coverage coverage-summary coverage-open coverage-check coverage-ci coverage-clean clean-coverage clean-test mutants mutants-quick mutants-check mutants-report lint lint-rust lint-frontend clippy fmt format fmt-check fmt-fix fmt-rust fmt-frontend fmt-docs check bench install-deps help profile profile-transpiler profile-tests profile-cargo-toml book-test book-test-fast book-build book-serve book-clean book-validate book-check validate-makefiles lint-scripts lint-no-nightly-binary bashrs-report
 # Configuration
 CARGO := cargo
 MAKEFLAGS += -j$(shell nproc)
@@ -401,7 +401,7 @@ quality-gate: lint clippy complexity-check ## Run quality checks
 	@echo "Quality gate passed ✅"
 # #@ Linting (bashrs-style: auto-fix vs strict)
 .PHONY: lint
-lint: lint-rust ## Run linters with auto-fix (development, non-blocking)
+lint: lint-rust lint-no-nightly-binary test-release-workflow ## Run linters with auto-fix and release hygiene checks
 	@echo "✅ Linting complete (auto-fixed where possible)"
 
 .PHONY: lint-rust
@@ -1028,6 +1028,16 @@ lint-scripts: ## Lint all shell scripts with bashrs
 	@echo "🔍 Linting shell scripts with bashrs..."
 	@which bashrs > /dev/null 2>&1 || { echo "❌ bashrs not found! Install with: cargo install bashrs"; exit 1; }
 	@./scripts/bashrs_validate_all.sh
+
+.PHONY: lint-no-nightly-binary
+lint-no-nightly-binary: ## Verify no stale nightly binary release publishing (R297)
+	@bash scripts/lint-no-nightly-binary.sh --self-test
+	@bash scripts/lint-no-nightly-binary.sh
+
+.PHONY: test-release-workflow
+test-release-workflow: ## Verify release.yml DP-1/DP-5/R283 invariants and mutants
+	@bash scripts/test-release-workflow.sh --self-test
+	@bash scripts/test-release-workflow.sh
 
 .PHONY: bashrs-report
 bashrs-report: ## Generate comprehensive bashrs validation report
