@@ -1,6 +1,6 @@
 # Depyler Makefile - Comprehensive Testing Infrastructure
 # Following NASA/SQLite reliability standards
-.PHONY: all build test test-full test-rust test-frontend test-fast test-comprehensive test-fixtures test-property test-compilation test-semantic validate quality-gate coverage coverage-summary coverage-open coverage-check coverage-ci coverage-clean clean-coverage clean-test mutants mutants-quick mutants-check mutants-report lint lint-rust lint-frontend clippy fmt format fmt-check fmt-fix fmt-rust fmt-frontend fmt-docs check bench install-deps help profile profile-transpiler profile-tests profile-cargo-toml book-test book-test-fast book-build book-serve book-clean book-validate book-check validate-makefiles lint-scripts lint-no-nightly-binary bashrs-report
+.PHONY: all build test test-full test-rust test-frontend test-fast test-comprehensive test-fixtures test-property test-compilation test-semantic validate quality-gate coverage coverage-summary coverage-open coverage-check coverage-ci coverage-clean clean-coverage clean-test mutants mutants-quick mutants-check mutants-report lint lint-rust lint-frontend clippy fmt format fmt-check fmt-fix fmt-rust fmt-frontend fmt-docs check bench install-deps help profile profile-transpiler profile-tests profile-cargo-toml book-test book-test-fast book-build book-serve book-clean book-validate book-check validate-makefiles lint-scripts lint-no-nightly-binary contracts bashrs-report
 # Configuration
 CARGO := cargo
 MAKEFLAGS += -j$(shell nproc)
@@ -1191,3 +1191,11 @@ coverage-fast-clean: ## Clean fast coverage artifacts
 	@echo "🧹 Cleaning fast coverage artifacts..."
 	@rm -rf $(FAST_TARGET)
 	@echo "✓ Fast target cleaned"
+
+contracts: ## Validate provable contracts and obligation bindings (pv >= 0.76)
+	@command -v pv >/dev/null 2>&1 || { echo "ERROR: pv not installed (install provable-contracts-cli >= 0.76)" >&2; exit 1; }
+	@pv lint --help 2>&1 | awk 'BEGIN { ok = 0 } /Usage: pv lint/ { ok = 1; exit } END { exit (ok ? 0 : 1) }' || { echo "ERROR: pv must be provable-contracts-cli >= 0.76 (not pipe viewer)" >&2; exit 1; }
+	@pv --version 2>&1 | awk 'BEGIN { ok = 0 } { if (match($$0, /[0-9]+\.[0-9]+/)) { split(substr($$0, RSTART, RLENGTH), v, "."); if (v[1] + 0 > 0 || v[2] + 0 >= 76) ok = 1; exit } } END { exit (ok ? 0 : 1) }' || { echo "ERROR: pv must be provable-contracts-cli >= 0.76" >&2; exit 1; }
+	@test -d contracts || { echo "ERROR: contracts/ directory not found" >&2; exit 1; }
+	@pv lint contracts
+	@pv obligations --gate .

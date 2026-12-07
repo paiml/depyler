@@ -1,0 +1,45 @@
+metadata:
+  version: 1.0.0
+  description: Deterministic Python-to-Rust transpilation contract for Depyler
+  references:
+  - 'Python 3.12 Language Reference: Data Model and Execution Model'
+  - 'Rust Reference: Functions and Items'
+  enforcement_level: standard
+equations:
+  transpiler_determinism:
+    formula: 'forall src: transpile(src) == transpile(src) (byte-identical Rust output)'
+    domain: Syntactically valid Python modules accepted by depyler-core
+    codomain: Deterministic Rust source strings with preserved function names
+    invariants:
+    - Repeated transpilation of identical Python input produces identical Rust output
+    - Function names declared in Python input are preserved in emitted Rust
+    preconditions:
+    - 'input.len() > 0'
+    - Input is valid Python syntax parseable by depyler-core
+    postconditions:
+    - 'result.len() > 0'
+    - Emitted Rust contains matching fn declaration
+    lean_theorem: Theorems.Transpiler_determinism
+proof_obligations:
+- type: invariant
+  property: Transpilation is deterministic and preserves declared function names
+  applies_to: transpiler_determinism
+falsification_tests:
+- id: FALSIFY-DET-001
+  rule: Identical Python input yields byte-identical Rust output across runs
+  prediction: 'def add(a: int, b: int) -> int: return a + b transpiles identically on two calls'
+  test: crates/depyler-core/src/lib.rs
+  if_fails: Transpilation output varied across invocations or dropped fn add
+kani_harnesses:
+- id: KANI-DET-001
+  obligation: Transpilation is deterministic and preserves declared function names
+  bound: 4
+  strategy: bounded_int
+  solver: cadical
+qa_gate:
+  id: F-DET-001
+  name: transpiler-determinism-v1 Contract
+  description: Deterministic transpilation quality gate
+  checks:
+  - validation
+  - falsification

@@ -1,0 +1,43 @@
+metadata:
+  version: 1.0.0
+  description: Python-to-Rust type inference soundness contract for Depyler
+  references:
+  - 'PEP 484: Type Hints'
+  - 'Rust Reference: Type System'
+  enforcement_level: standard
+equations:
+  type_inference_soundness:
+    formula: 'forall expr with annotation T: infer(expr) maps primitive Python types to concrete Rust types'
+    domain: Annotated Python function signatures and expressions
+    codomain: Concrete Rust primitive and collection types (i64, f64, bool, String, Vec<T>)
+    invariants:
+    - Primitive Python type annotations map deterministically to Rust types
+    - Type inference never panics on well-formed HIR nodes
+    preconditions:
+    - 'hir_node.is_valid()'
+    postconditions:
+    - 'rust_type.is_concrete()'
+    lean_theorem: Theorems.Type_inference_soundness
+proof_obligations:
+- type: soundness
+  property: Primitive Python annotations map soundly and deterministically to Rust types
+  applies_to: type_inference_soundness
+falsification_tests:
+- id: FALSIFY-TYP-001
+  rule: Primitive type annotations (int, float, bool, str) infer concrete Rust types
+  prediction: 'Annotated Python parameters map to concrete Rust types without panicking'
+  test: crates/depyler-core/src/type_mapper.rs
+  if_fails: Type mapper panicked or emitted an unresolved placeholder type
+kani_harnesses:
+- id: KANI-TYP-001
+  obligation: Primitive Python annotations map soundly and deterministically to Rust types
+  bound: 4
+  strategy: bounded_int
+  solver: cadical
+qa_gate:
+  id: F-TYP-001
+  name: type-inference-v1 Contract
+  description: Type inference soundness quality gate
+  checks:
+  - validation
+  - falsification

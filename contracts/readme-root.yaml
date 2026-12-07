@@ -1,0 +1,43 @@
+metadata:
+  version: 1.0.0
+  description: Root README accuracy contract for Depyler
+  references:
+  - 'README.md'
+  - 'Cargo.toml'
+  enforcement_level: standard
+equations:
+  readme_crate_alignment:
+    formula: 'README.md installation and CLI examples match workspace crate name depyler'
+    domain: Repository root README.md and Cargo.toml workspace manifest
+    codomain: Boolean alignment verdict
+    invariants:
+    - README references depyler CLI binary present in crates/depyler
+    - README links and commands remain consistent with Cargo.toml version and crates
+    preconditions:
+    - 'readme.len() > 0'
+    postconditions:
+    - 'readme.contains("depyler")'
+    lean_theorem: Theorems.Readme_crate_alignment
+proof_obligations:
+- type: completeness
+  property: Root README documents the depyler binary and matches Cargo.toml workspace
+  applies_to: readme_crate_alignment
+falsification_tests:
+- id: FALSIFY-README-001
+  rule: Root README exists and documents depyler CLI usage
+  prediction: 'README.md is non-empty and references depyler'
+  test: README.md
+  if_fails: README.md is missing or contradicts Cargo.toml crate identity
+kani_harnesses:
+- id: KANI-README-001
+  obligation: Root README documents the depyler binary and matches Cargo.toml workspace
+  bound: 1
+  strategy: bounded_int
+  solver: cadical
+qa_gate:
+  id: F-README-001
+  name: readme-root Contract
+  description: Root README accuracy quality gate
+  checks:
+  - validation
+  - falsification
