@@ -149,6 +149,9 @@ fn parse_flags(
         *pos += 1;
     }
     if chars.get(*pos) == Some(&'0') {
+        if matches!(out.align, Some('<' | '>' | '^')) {
+            bail!("Unsupported f-string format spec '{spec}': the '0' flag with an explicit alignment is not supported in Rust std::fmt");
+        }
         out.zero_pad = true;
         *pos += 1;
     }
@@ -188,22 +191,24 @@ fn parse_type(
     spec: &str,
     precision: &mut Option<String>,
 ) -> Result<Option<char>> {
-    if pos == chars.len() {
-        return Ok(None);
-    }
-    if pos + 1 != chars.len() {
+    if pos + 1 < chars.len() {
         bail!("Unsupported or invalid f-string format spec '{spec}'");
     }
-    match chars[pos] {
-        'd' | 's' => Ok(None),
-        'f' | 'F' => {
+    let ty = chars.get(pos).copied();
+    if precision.is_some() && !matches!(ty, Some('f' | 'F' | 's' | 'e' | 'E')) {
+        bail!("Unsupported f-string format spec '{spec}': precision needs an explicit type (write '.3f' for decimals or '.3s' to truncate a string); Python's untyped precision means significant digits, Rust's means decimals");
+    }
+    match ty {
+        None | Some('d' | 's') => Ok(None),
+        Some('f' | 'F') => {
             if precision.is_none() {
                 *precision = Some("6".to_string());
             }
             Ok(None)
         }
-        ch @ ('x' | 'X' | 'b' | 'o' | 'e' | 'E') => Ok(Some(ch)),
-        ch => bail!("Unsupported f-string format type '{ch}' in spec '{spec}'"),
+        Some(ch @ ('x' | 'X' | 'b' | 'o')) => Ok(Some(ch)),
+        Some('e' | 'E') => bail!("Unsupported f-string format spec '{spec}': exponent notation differs (Python prints 5.00e+00, Rust prints 5.00e0)"),
+        Some(ch) => bail!("Unsupported f-string format type '{ch}' in spec '{spec}'"),
     }
 }
 
@@ -268,8 +273,6 @@ mod tests {
         assert_eq!(translate_python_format_spec("b").unwrap(), "{:b}");
         assert_eq!(translate_python_format_spec("o").unwrap(), "{:o}");
         assert_eq!(translate_python_format_spec("#010x").unwrap(), "{:#010x}");
-        assert_eq!(translate_python_format_spec(".2e").unwrap(), "{:.2e}");
-        assert_eq!(translate_python_format_spec(".2E").unwrap(), "{:.2E}");
     }
 
     #[test]
@@ -290,7 +293,10 @@ mod tests {
 
     #[test]
     fn test_reject_unsupported_specs() {
-        for bad in [",", "_d", ",.2f", ".1%", " d", "z.2f", "*=8d", "=8d", "g", "c", "{>5", "."] {
+        for bad in [
+            ",", "_d", ",.2f", ".1%", " d", "z.2f", "*=8d", "=8d", "g", "c", "{>5", ".", ".3",
+            ">9.3", ".2e", "E", ".2x", ".1d", "<05", "*>05d",
+        ] {
             assert!(
                 translate_python_format_spec(bad).is_err(),
                 "expected error for unsupported spec '{bad}'"

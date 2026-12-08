@@ -75,14 +75,9 @@ fn test_gh286_sign_and_alternate_form() {
 }
 
 #[test]
-fn test_gh286_scientific_and_string_specs() {
-    let code = transpile(
-        "def sci(x: float, s: str) -> str:\n    return f\"{x:.2e} {x:.2E} {s:.5s} {s:>8s}\"\n",
-    );
-    assert!(
-        code.contains("{:.2e} {:.2E} {:.5} {:>8}"),
-        "expected scientific and string placeholders in:\n{code}"
-    );
+fn test_gh286_string_specs() {
+    let code = transpile("def text(s: str) -> str:\n    return f\"{s:.5s} {s:>8s}\"\n");
+    assert!(code.contains("{:.5} {:>8}"), "expected string placeholders in:\n{code}");
 }
 
 #[test]
@@ -160,5 +155,111 @@ def fmt_all(rate: float, n: int, s: str) -> str:
         run.status.success(),
         "compiled binary assertion failed:\n{}",
         String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+/// Compile `python` and run `main_body` against the generated module.
+fn run_generated(python: &str, main_body: &str) {
+    let rust_code = transpile(python);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_path = dir.path().join("gh286_run.rs");
+    let bin_path = dir.path().join("gh286_run_bin");
+    let harness = format!(
+        "#[allow(warnings)]\nmod generated {{\n{rust_code}\n}}\n\nfn main() {{\n{main_body}\n}}\n"
+    );
+    std::fs::write(&src_path, &harness).expect("write rs");
+    let compile = Command::new("rustc")
+        .args(["--edition", "2021"])
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke rustc");
+    assert!(
+        compile.status.success(),
+        "generated Rust failed to compile:\n{}\n--- code ---\n{harness}",
+        String::from_utf8_lossy(&compile.stderr),
+    );
+    let run = Command::new(&bin_path).output().expect("run compiled binary");
+    assert!(
+        run.status.success(),
+        "output differs from Python:\n{}\n--- code ---\n{harness}",
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn test_gh286_signed_radix_matches_python() {
+    run_generated(
+        "def radix(n: int) -> str:\n    return f\"{n:x}|{n:#X}|{n:#010x}|{n:08b}|{n:>6o}|{n:+x}\"\n",
+        "    assert_eq!(generated::radix(-42), \"-2a|-0X2A|-0x000002a|-0101010|   -52|-2a\");\n    assert_eq!(generated::radix(42), \"2a|0X2A|0x0000002a|00101010|    52|+2a\");",
+    );
+}
+
+#[test]
+fn test_gh286_class_method_signed_radix() {
+    let code = transpile(
+        "class R:\n    def __init__(self, v: int):\n        self.v = v\n\n    def render(self, n: int) -> str:\n        return f\"{n:x}\"\n",
+    );
+    assert!(code.contains("pad_integral"), "expected sign-aware radix wrapper in:\n{code}");
+}
+
+#[test]
+fn test_gh286_fixed_point_on_int_matches_python() {
+    run_generated(
+        "def fixed(n: int) -> str:\n    return f\"{n:.2f}\"\n",
+        "    assert_eq!(generated::fixed(-5), \"-5.00\");",
+    );
+}
+
+#[test]
+fn test_gh286_optional_value_with_spec_compiles() {
+    run_generated(
+        "from typing import Optional\n\ndef opt(x: Optional[float]) -> str:\n    return f\"{x:.2f}\"\n",
+        "    assert_eq!(generated::opt(Some(3.14159).into()), \"3.14\");",
+    );
+}
+
+#[test]
+fn test_gh286_argparse_option_with_spec_unwraps() {
+    let code = transpile(
+        "import argparse\n\ndef main():\n    parser = argparse.ArgumentParser()\n    parser.add_argument(\"--rate\", type=float)\n    args = parser.parse_args()\n    print(f\"{args.rate:.2f}\")\n",
+    );
+    assert!(
+        code.contains("NoneType.__format__"),
+        "Option<f64> must be unwrapped before applying the spec:\n{code}"
+    );
+}
+
+#[test]
+fn test_gh286_specs_rust_cannot_reproduce_are_refused() {
+    for (label, py, needle) in [
+        ("precision without type", "def f(x: float) -> str:\n    return f\"{x:.3}\"\n", ".3f"),
+        (
+            "width and precision without type",
+            "def f(x: float) -> str:\n    return f\"{x:>9.3}\"\n",
+            ".3f",
+        ),
+        ("exponent", "def f(x: float) -> str:\n    return f\"{x:.2e}\"\n", "exponent"),
+        ("upper exponent", "def f(x: float) -> str:\n    return f\"{x:E}\"\n", "exponent"),
+        ("hex precision", "def f(n: int) -> str:\n    return f\"{n:.2x}\"\n", "precision"),
+        (
+            "path spec",
+            "from pathlib import Path\n\ndef f(p: Path) -> str:\n    return f\"{p:>20}\"\n",
+            "Path",
+        ),
+    ] {
+        match try_transpile(py) {
+            Ok(code) => panic!("{label} must be refused, got:\n{code}"),
+            Err(e) => assert!(e.contains(needle), "{label}: error lacks '{needle}': {e}"),
+        }
+    }
+}
+
+#[test]
+fn test_gh286_narrowed_optional_with_spec_compiles() {
+    run_generated(
+        "from typing import Optional\n\ndef opt(x: Optional[float]) -> str:\n    if x is not None:\n        return f\"{x:.2f}\"\n    return \"none\"\n",
+        "    assert_eq!(generated::opt(&Some(3.14159)), \"3.14\");\n    assert_eq!(generated::opt(&None), \"none\");",
     );
 }

@@ -23,6 +23,9 @@ contract:
     - "integer base specs (`x`, `X`, `b`, `o`, `d`) translate to Rust (`{:x}`, `{:X}`, `{:b}`, `{:o}`, `{}`)"
     - "alignment (`<`, `>`, `^`), optional fill char, width, zero-padding (`0`), sign (`+`), and alternate form (`#`) are preserved in valid Rust std::fmt order"
     - "unsupported Python format specs (e.g. `,`, `_`, `%`, space sign, dynamic nested specs) return Err rather than silently dropping the spec"
+    - "specs Rust cannot reproduce (`e`/`E`, precision without `f`/`s`, `0` flag with explicit alignment, any spec on a Path) return Err"
+    - "`x`/`X`/`b`/`o` print sign and magnitude for negative integers, with Python's `0X` prefix for `#X`"
+    - "a spec on an Option value formats the payload and panics on None, where Python raises TypeError"
     - "generated Rust code compiles cleanly with rustc and formats values matching Python output"
   invariants:
     - "variable usage, DCE, parameter usage, and argparse field discovery still see expressions wrapped with format specs"
@@ -34,7 +37,13 @@ contract:
     - test_gh286_zero_padding
     - test_gh286_alignment_width_and_fill
     - test_gh286_sign_and_alternate_form
-    - test_gh286_scientific_and_string_specs
+    - test_gh286_string_specs
+    - test_gh286_signed_radix_matches_python
+    - test_gh286_class_method_signed_radix
+    - test_gh286_fixed_point_on_int_matches_python
+    - test_gh286_optional_value_with_spec_compiles
+    - test_gh286_argparse_option_with_spec_unwraps
+    - test_gh286_specs_rust_cannot_reproduce_are_refused
     - test_gh286_plain_fstring_unchanged
     - test_gh286_class_method_direct_rules
     - test_gh286_unsupported_specs_fail_explicitly

@@ -260,14 +260,14 @@ impl<'a> ExprConverter<'a> {
                 FStringPart::Expr(expr) => {
                     let (inner_expr, format_spec) =
                         crate::hir::fstring_format::unwrap_fstring_format_spec(expr);
-                    let placeholder = match format_spec {
+                    let arg_expr = self.convert(inner_expr)?;
+                    let (placeholder, arg_expr) = match format_spec {
                         Some(spec) => {
-                            crate::hir::fstring_format::translate_python_format_spec(spec)?
+                            crate::rust_gen::fstring_spec::apply_format_spec(spec, arg_expr)?
                         }
-                        None => "{}".to_string(),
+                        None => ("{}".to_string(), arg_expr),
                     };
                     template.push_str(&placeholder);
-                    let arg_expr = self.convert(inner_expr)?;
                     args.push(arg_expr);
                 }
             }
