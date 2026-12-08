@@ -1,0 +1,37 @@
+metadata:
+  version: 1.0.0
+  kind: pattern
+  description: Python-to-Rust primitive type mapping contract for Depyler
+  references:
+  - 'PEP 484: Type Hints'
+  - 'Rust Reference: Type System'
+  enforcement_level: standard
+equations:
+  type_inference_soundness:
+    formula: 'forall primitive-annotated fn: transpile(fn) emits concrete Rust types without panicking'
+    domain: Python functions annotated with primitive types (int, float, bool, str)
+    codomain: Concrete Rust primitive and string types (i32/i64, f64, bool, String/&str)
+    invariants:
+    - Primitive Python type annotations map to concrete Rust types (configurable integer width i32/i64, f64, bool, String/&str)
+    - Transpilation of well-formed primitive-annotated functions succeeds without panicking
+    preconditions:
+    - 'input.len() > 0'
+    postconditions:
+    - 'result.is_ok()'
+proof_obligations:
+- type: soundness
+  property: Primitive Python annotations map to concrete Rust types without panicking
+  applies_to: type_inference_soundness
+falsification_tests:
+- id: FALSIFY-TYP-001
+  rule: Primitive type annotations (int, float, bool, str) transpile to concrete Rust types
+  prediction: 'def describe(n: int, ratio: float, flag: bool, label: str) -> bool maps all four primitives to concrete Rust types'
+  test: crates/depyler-core/tests/contract_obligations.rs::falsify_typ_001_primitive_type_mapping
+  if_fails: Primitive type mapping panicked or omitted a concrete Rust primitive type
+qa_gate:
+  id: F-TYP-001
+  name: type-inference-v1 Contract
+  description: Primitive type mapping quality gate
+  checks:
+  - validation
+  - falsification

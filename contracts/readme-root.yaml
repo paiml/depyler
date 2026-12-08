@@ -1,0 +1,37 @@
+metadata:
+  version: 1.0.0
+  kind: pattern
+  description: Root README crate-identity contract for Depyler
+  references:
+  - 'README.md'
+  - 'Cargo.toml'
+  enforcement_level: standard
+equations:
+  readme_crate_alignment:
+    formula: 'README.md is non-empty, documents depyler transpile, and Cargo.toml declares member crates/depyler'
+    domain: Repository root README.md and Cargo.toml workspace manifest
+    codomain: Boolean alignment verdict
+    invariants:
+    - Root README.md is non-empty and documents the depyler transpile command
+    - Root Cargo.toml workspace includes crates/depyler
+    preconditions:
+    - 'readme.len() > 0'
+    postconditions:
+    - 'readme.contains("depyler transpile") && workspace.members.contains("crates/depyler")'
+proof_obligations:
+- type: completeness
+  property: Root README documents depyler and matches Cargo.toml workspace member crates/depyler
+  applies_to: readme_crate_alignment
+falsification_tests:
+- id: FALSIFY-README-001
+  rule: Root README exists, documents depyler transpile, and matches Cargo.toml crates/depyler
+  prediction: 'falsify_readme_001_readme_matches_workspace passes against workspace root'
+  test: crates/depyler-core/tests/contract_obligations.rs::falsify_readme_001_readme_matches_workspace
+  if_fails: README.md is missing/empty or contradicts Cargo.toml workspace crate identity
+qa_gate:
+  id: F-README-001
+  name: readme-root Contract
+  description: Root README crate-identity quality gate
+  checks:
+  - validation
+  - falsification
