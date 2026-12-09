@@ -141,18 +141,41 @@ fn python_float(arg: syn::Expr, upper: bool) -> syn::Expr {
 
 /// Rust prints negative integers in two's complement for `x`/`X`/`b`/`o`; Python
 /// prints sign and magnitude. `pad_integral` applies sign, prefix, width and fill.
+/// Lossless across all signed/unsigned Rust integer primitives (no runtime panic).
 fn signed_radix(arg: syn::Expr, radix: syn::Ident, digits: &str, prefix: &str) -> syn::Expr {
     parse_quote! {
         {
-            struct PyRadix(i128);
+            struct PyRadix(bool, u128);
             impl std::fmt::#radix for PyRadix {
                 fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    let digits = format!(#digits, self.0.unsigned_abs());
-                    f.pad_integral(self.0 >= 0, #prefix, &digits)
+                    let digits = format!(#digits, self.1);
+                    f.pad_integral(self.0, #prefix, &digits)
                 }
             }
-            // qualified path: `TryFrom` is not in the pre-2021 prelude
-            PyRadix(<i128 as std::convert::TryFrom<_>>::try_from((#arg).clone()).expect("integer out of range"))
+            trait IntoPyRadix {
+                fn into_py_radix(self) -> PyRadix;
+            }
+            macro_rules! impl_py_radix_signed {
+                ($($t:ty),*) => {
+                    $(impl IntoPyRadix for $t {
+                        fn into_py_radix(self) -> PyRadix {
+                            PyRadix(self >= 0, self.unsigned_abs() as u128)
+                        }
+                    })*
+                };
+            }
+            macro_rules! impl_py_radix_unsigned {
+                ($($t:ty),*) => {
+                    $(impl IntoPyRadix for $t {
+                        fn into_py_radix(self) -> PyRadix {
+                            PyRadix(true, self as u128)
+                        }
+                    })*
+                };
+            }
+            impl_py_radix_signed!(i8, i16, i32, i64, i128, isize);
+            impl_py_radix_unsigned!(u8, u16, u32, u64, u128, usize);
+            IntoPyRadix::into_py_radix((#arg).clone())
         }
     }
 }

@@ -253,13 +253,17 @@ pub(crate) fn convert_method_stmt(
             param_types,
             class_field_types,
         ),
-        _ => convert_stmt_with_context(
-            stmt,
-            type_mapper,
-            is_classmethod,
-            vararg_functions,
-            param_types,
-        ),
+        _ => {
+            let mut scoped_types = param_types.clone();
+            invalidate_bound_names_in_stmt(stmt, &mut scoped_types);
+            convert_stmt_with_context(
+                stmt,
+                type_mapper,
+                is_classmethod,
+                vararg_functions,
+                &scoped_types,
+            )
+        }
     }
 }
 

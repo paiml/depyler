@@ -189,9 +189,15 @@ fn run_generated(python: &str, main_body: &str) {
 
 #[test]
 fn test_gh286_signed_radix_matches_python() {
+    let py = "def radix(n: int) -> str:\n    return f\"{n:x}|{n:#X}|{n:#010x}|{n:08b}|{n:>6o}|{n:+x}\"\n";
+    let code = transpile(py);
+    assert!(
+        !code.contains("integer out of range") && !code.contains(".expect("),
+        "signed_radix must be panic-free without runtime .expect():\n{code}"
+    );
     run_generated(
-        "def radix(n: int) -> str:\n    return f\"{n:x}|{n:#X}|{n:#010x}|{n:08b}|{n:>6o}|{n:+x}\"\n",
-        "    assert_eq!(generated::radix(-42), \"-2a|-0X2A|-0x000002a|-0101010|   -52|-2a\");\n    assert_eq!(generated::radix(42), \"2a|0X2A|0x0000002a|00101010|    52|+2a\");",
+        py,
+        "    assert_eq!(generated::radix(-42), \"-2a|-0X2A|-0x000002a|-0101010|   -52|-2a\");\n    assert_eq!(generated::radix(42), \"2a|0X2A|0x0000002a|00101010|    52|+2a\");\n    assert_eq!(generated::radix(i32::MIN), \"-80000000|-0X80000000|-0x80000000|-10000000000000000000000000000000|-20000000000|-80000000\");",
     );
 }
 
@@ -301,6 +307,22 @@ fn test_gh286_class_method_rebinding_invalidates_local_type() {
         (
             "if branch rebinding",
             "class R:\n    def render(self, flag: bool) -> str:\n        total = 1.5\n        if flag:\n            total = \"abc\"\n        return f\"{total:.2f}\"\n",
+        ),
+        (
+            "if branch rebinding used inside same branch",
+            "class R:\n    def render(self, flag: bool) -> str:\n        total = 1.5\n        if flag:\n            total = \"abc\"\n            return f\"{total:.2f}\"\n        return \"\"\n",
+        ),
+        (
+            "else branch rebinding used inside else branch",
+            "class R:\n    def render(self, flag: bool) -> str:\n        total = 1.5\n        if flag:\n            return \"\"\n        else:\n            total = \"abc\"\n            return f\"{total:.2f}\"\n",
+        ),
+        (
+            "try body rebinding used inside try body",
+            "class R:\n    def render(self) -> str:\n        total = 1.5\n        try:\n            total = \"abc\"\n            return f\"{total:.2f}\"\n        except Exception:\n            return \"\"\n",
+        ),
+        (
+            "with target rebinding used inside with body",
+            "class R:\n    def render(self, ctx) -> str:\n        total = 1.5\n        with ctx as total:\n            return f\"{total:.2f}\"\n",
         ),
         (
             "for target rebinding after loop",
