@@ -116,8 +116,9 @@ pub(crate) fn invalidate_bound_names_in_stmts(
 
 /// Conservatively invalidate every local name bound anywhere in `stmt`.
 ///
-/// Exhaustive field patterns on `While` and `For` ensure any future `else`
-/// clause added to the HIR becomes a compile error rather than a silent skip.
+/// The `While` and `For` arms name every field explicitly, so a future `else`
+/// clause added to either variant becomes a compile error rather than a silent
+/// skip. The other arms use `..` and do not carry that guarantee.
 pub(crate) fn invalidate_bound_names_in_stmt(
     stmt: &HirStmt,
     local_types: &mut HashMap<String, Type>,
