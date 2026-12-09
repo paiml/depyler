@@ -405,8 +405,12 @@ mod tests {
     }
 
     #[test]
-    fn invalidate_bound_names_covers_all_binding_statements() {
+    fn invalidate_bound_names_covers_every_hir_stmt_variant() {
+        // `arr` and `self` are the bases of the Index/Attribute targets below:
+        // writing `arr[1] = ..` or `self.f = ..` rebinds no local, so both must survive.
         let mut locals: HashMap<String, Type> = [
+            "arr",
+            "self",
             "t1",
             "t2",
             "if_t",
@@ -483,13 +487,22 @@ mod tests {
                 body: vec![],
                 docstring: None,
             },
+            // Statements that bind no name must leave every entry in place.
+            HirStmt::Return(Some(lit.clone())),
+            HirStmt::Expr(lit.clone()),
+            HirStmt::Raise { exception: Some(lit.clone()), cause: None },
+            HirStmt::Break { label: None },
+            HirStmt::Continue { label: None },
+            HirStmt::Assert { test: lit.clone(), msg: None },
             HirStmt::Pass,
         ];
 
         for stmt in &stmts {
             record_local_type(stmt, &mut locals, &no_declared);
         }
-        assert_eq!(locals.len(), 1);
-        assert_eq!(locals.get("untouched"), Some(&Type::Int));
+        let mut left: Vec<&str> = locals.keys().map(String::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["arr", "self", "untouched"]);
+        assert!(locals.values().all(|t| *t == Type::Int));
     }
 }
