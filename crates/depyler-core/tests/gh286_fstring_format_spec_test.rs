@@ -133,11 +133,12 @@ def fmt_all(rate: float, n: int, s: str) -> str:
     let bin_path = dir.path().join("gh286_bin");
 
     let harness = format!(
-        "#[allow(warnings)]\nmod generated {{\n{rust_code}\n}}\n\nfn main() {{\n    let out = generated::fmt_all(0.5, 42, \"hi\".into());\n    assert_eq!(out, \"0.500|00042|0x2a|2A|101010|52|    hi|----hi|+42\");\n}}\n"
+        "mod generated {{\n{rust_code}\n}}\n\nfn main() {{\n    let out = generated::fmt_all(0.5, 42, \"hi\".into());\n    assert_eq!(out, \"0.500|00042|0x2a|2A|101010|52|    hi|----hi|+42\");\n}}\n"
     );
     std::fs::write(&src_path, &harness).expect("write rs");
 
     let compile = Command::new("rustc")
+        .args(["--edition", "2021", "-D", "warnings"])
         .arg(&src_path)
         .arg("-o")
         .arg(&bin_path)
@@ -164,12 +165,10 @@ fn run_generated(python: &str, main_body: &str) {
     let dir = tempfile::tempdir().expect("tempdir");
     let src_path = dir.path().join("gh286_run.rs");
     let bin_path = dir.path().join("gh286_run_bin");
-    let harness = format!(
-        "#[allow(warnings)]\nmod generated {{\n{rust_code}\n}}\n\nfn main() {{\n{main_body}\n}}\n"
-    );
+    let harness = format!("mod generated {{\n{rust_code}\n}}\n\nfn main() {{\n{main_body}\n}}\n");
     std::fs::write(&src_path, &harness).expect("write rs");
     let compile = Command::new("rustc")
-        .args(["--edition", "2021"])
+        .args(["--edition", "2021", "-D", "warnings"])
         .arg(&src_path)
         .arg("-o")
         .arg(&bin_path)
@@ -286,6 +285,138 @@ fn test_gh286_literal_braces_print_and_dce_with_spec() {
         !code.contains("__depyler_fstring_format"),
         "sentinel must never leak into generated Rust:\n{code}"
     );
+}
+
+#[test]
+fn test_gh286_literal_only_fstring_with_braces() {
+    run_generated(
+        "def lit_braces() -> str:\n    return f\"{{x}}\"\n\nclass L:\n    def __init__(self, v: int):\n        self.v = v\n\n    def lit(self) -> str:\n        return f\"{{x}}\"\n",
+        "    assert_eq!(generated::lit_braces(), \"{x}\");\n    assert_eq!(generated::L::new(1).lit(), \"{x}\");",
+    );
+}
+
+#[test]
+fn test_gh286_class_method_rebinding_invalidates_local_type() {
+    for (label, py) in [
+        (
+            "if branch rebinding",
+            "class R:\n    def render(self, flag: bool) -> str:\n        total = 1.5\n        if flag:\n            total = \"abc\"\n        return f\"{total:.2f}\"\n",
+        ),
+        (
+            "for target rebinding after loop",
+            "from typing import List\n\nclass R:\n    def render(self, names: List[str]) -> str:\n        total = 1.5\n        for total in names:\n            pass\n        return f\"{total:.2f}\"\n",
+        ),
+        (
+            "for target rebinding inside loop",
+            "from typing import List\n\nclass R:\n    def render(self, names: List[str]) -> str:\n        total = 1.5\n        for total in names:\n            return f\"{total:.2f}\"\n        return \"\"\n",
+        ),
+        (
+            "while body rebinding",
+            "class R:\n    def render(self, flag: bool) -> str:\n        total = 1.5\n        while flag:\n            total = \"abc\"\n            break\n        return f\"{total:.2f}\"\n",
+        ),
+        (
+            "tuple unpack rebinding",
+            "class R:\n    def render(self, pair) -> str:\n        total = 1.5\n        total, other = pair\n        return f\"{total:.2f}\"\n",
+        ),
+    ] {
+        match try_transpile(py) {
+            Ok(code) => panic!("{label} must be refused, got:\n{code}"),
+            Err(e) => assert!(
+                e.contains("Unsupported f-string"),
+                "{label}: refused for an unrelated reason: {e}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn test_gh286_differential_against_python3() {
+    let py_funcs = r#"
+def fmt_all(rate: float, n: int, s: str) -> str:
+    return f"{rate:.3f}|{n:05d}|{n:#x}|{n:X}|{n:b}|{n:o}|{s:>6}|{s:->6}|{n:+d}"
+
+def radix(n: int) -> str:
+    return f"{n:x}|{n:#X}|{n:#010x}|{n:08b}|{n:>6o}|{n:+x}"
+
+def helper() -> float:
+    return 2.5
+
+def calc(n: int, x: float) -> str:
+    return f"{n * 2:.2f}|{3:.1f}|{-n:.1f}|{n + x:.2f}|{len('ab'):.1f}|{n / 2:.2f}|{n // 2:.1f}|{n % 3:F}|{n - 7:+05d}|{helper():.2f}|{abs(n):.1f}"
+
+def non_finite(x: float) -> str:
+    return f"{x:.2f}|{x:+.2f}|{x:08.2f}|{x:*^9.2f}|{x:F}|{x:+08.2F}"
+
+def lit_braces() -> str:
+    return f"{{x}}"
+"#;
+    let py_driver = format!(
+        "{py_funcs}\n\
+         print(fmt_all(0.5, 42, 'hi'))\n\
+         print(radix(-42))\n\
+         print(radix(42))\n\
+         print(calc(5, 0.5))\n\
+         print(calc(-7, 0.5))\n\
+         print(non_finite(float('nan')))\n\
+         print(non_finite(-float('nan')))\n\
+         print(non_finite(float('inf')))\n\
+         print(non_finite(float('-inf')))\n\
+         print(non_finite(-3.14159))\n\
+         print(non_finite(2.5))\n\
+         print(lit_braces())\n"
+    );
+    let py_out = Command::new("python3")
+        .args(["-I", "-c", &py_driver])
+        .output()
+        .expect("invoke python3 -I for differential ground truth");
+    assert!(
+        py_out.status.success(),
+        "python3 -I failed:\n{}",
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+    let expected = String::from_utf8(py_out.stdout).expect("utf8 python3 stdout");
+
+    let rust_code = transpile(py_funcs);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_path = dir.path().join("gh286_diff.rs");
+    let bin_path = dir.path().join("gh286_diff_bin");
+    let harness = format!(
+        "mod generated {{\n{rust_code}\n}}\n\nfn main() {{\n\
+         println!(\"{{}}\", generated::fmt_all(0.5, 42, \"hi\".into()));\n\
+         println!(\"{{}}\", generated::radix(-42));\n\
+         println!(\"{{}}\", generated::radix(42));\n\
+         println!(\"{{}}\", generated::calc(5, 0.5));\n\
+         println!(\"{{}}\", generated::calc(-7, 0.5));\n\
+         println!(\"{{}}\", generated::non_finite(f64::NAN));\n\
+         println!(\"{{}}\", generated::non_finite(-f64::NAN));\n\
+         println!(\"{{}}\", generated::non_finite(f64::INFINITY));\n\
+         println!(\"{{}}\", generated::non_finite(f64::NEG_INFINITY));\n\
+         println!(\"{{}}\", generated::non_finite(-3.14159));\n\
+         println!(\"{{}}\", generated::non_finite(2.5));\n\
+         println!(\"{{}}\", generated::lit_braces());\n\
+         }}\n"
+    );
+    std::fs::write(&src_path, &harness).expect("write rs");
+    let compile = Command::new("rustc")
+        .args(["--edition", "2021", "-D", "warnings"])
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke rustc");
+    assert!(
+        compile.status.success(),
+        "generated Rust failed to compile:\n{}\n--- code ---\n{harness}",
+        String::from_utf8_lossy(&compile.stderr),
+    );
+    let run = Command::new(&bin_path).output().expect("run compiled binary");
+    assert!(
+        run.status.success(),
+        "compiled binary failed:\n{}",
+        String::from_utf8_lossy(&run.stderr),
+    );
+    let actual = String::from_utf8(run.stdout).expect("utf8 rust stdout");
+    assert_eq!(actual, expected, "transpiled Rust output diverged from python3 -I");
 }
 
 #[test]

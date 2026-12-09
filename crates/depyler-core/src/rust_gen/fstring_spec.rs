@@ -44,7 +44,7 @@ pub(crate) fn apply_format_spec(
         }
         // Rust ignores precision on integers, so `f` must see a float
         SpecAdapter::IntAsPythonFloat { upper } => {
-            python_float(parse_quote! { ((#arg).clone() as f64) }, upper)
+            python_float(parse_quote! { (#arg).clone() as f64 }, upper)
         }
         SpecAdapter::PythonFloat { upper } => python_float(parse_quote! { (#arg).clone() }, upper),
         SpecAdapter::Direct => arg,

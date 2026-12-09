@@ -46,6 +46,9 @@ contract:
     - test_gh286_class_method_fixed_point_on_int_matches_python
     - test_gh286_class_method_local_variable_matches_python
     - test_gh286_literal_braces_print_and_dce_with_spec
+    - test_gh286_literal_only_fstring_with_braces
+    - test_gh286_class_method_rebinding_invalidates_local_type
+    - test_gh286_differential_against_python3
     - test_gh286_unproven_or_disallowed_values_are_refused
     - test_gh286_specs_rust_cannot_reproduce_are_refused
     - test_gh286_plain_fstring_unchanged

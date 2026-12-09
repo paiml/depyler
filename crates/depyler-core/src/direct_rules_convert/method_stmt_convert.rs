@@ -78,6 +78,7 @@ fn record_method_local_type(
 ) {
     let HirStmt::Assign { target: AssignTarget::Symbol(name), type_annotation, value } = stmt
     else {
+        invalidate_bound_names_in_stmt(stmt, local_types);
         return;
     };
     let declared = |e: &HirExpr| match e {
@@ -97,6 +98,84 @@ fn record_method_local_type(
         local_types.insert(name.clone(), ty);
     } else {
         local_types.remove(name);
+    }
+}
+
+fn invalidate_target_names(
+    target: &AssignTarget,
+    local_types: &mut std::collections::HashMap<String, Type>,
+) {
+    match target {
+        AssignTarget::Symbol(name) => {
+            local_types.remove(name);
+        }
+        AssignTarget::Tuple(items) => {
+            for item in items {
+                invalidate_target_names(item, local_types);
+            }
+        }
+        AssignTarget::Index { .. } | AssignTarget::Attribute { .. } => {}
+    }
+}
+
+fn invalidate_bound_names_in_stmts(
+    stmts: &[HirStmt],
+    local_types: &mut std::collections::HashMap<String, Type>,
+) {
+    for stmt in stmts {
+        invalidate_bound_names_in_stmt(stmt, local_types);
+    }
+}
+
+fn invalidate_bound_names_in_stmt(
+    stmt: &HirStmt,
+    local_types: &mut std::collections::HashMap<String, Type>,
+) {
+    match stmt {
+        HirStmt::Assign { target, .. } => invalidate_target_names(target, local_types),
+        HirStmt::If { then_body, else_body, .. } => {
+            invalidate_bound_names_in_stmts(then_body, local_types);
+            if let Some(else_stmts) = else_body {
+                invalidate_bound_names_in_stmts(else_stmts, local_types);
+            }
+        }
+        HirStmt::While { body, .. } => invalidate_bound_names_in_stmts(body, local_types),
+        HirStmt::For { target, body, .. } => {
+            invalidate_target_names(target, local_types);
+            invalidate_bound_names_in_stmts(body, local_types);
+        }
+        HirStmt::With { target, body, .. } => {
+            if let Some(name) = target {
+                local_types.remove(name);
+            }
+            invalidate_bound_names_in_stmts(body, local_types);
+        }
+        HirStmt::Try { body, handlers, orelse, finalbody } => {
+            invalidate_bound_names_in_stmts(body, local_types);
+            for handler in handlers {
+                if let Some(name) = &handler.name {
+                    local_types.remove(name);
+                }
+                invalidate_bound_names_in_stmts(&handler.body, local_types);
+            }
+            if let Some(stmts) = orelse {
+                invalidate_bound_names_in_stmts(stmts, local_types);
+            }
+            if let Some(stmts) = finalbody {
+                invalidate_bound_names_in_stmts(stmts, local_types);
+            }
+        }
+        HirStmt::Block(stmts) => invalidate_bound_names_in_stmts(stmts, local_types),
+        HirStmt::FunctionDef { name, .. } => {
+            local_types.remove(name);
+        }
+        HirStmt::Return(_)
+        | HirStmt::Expr(_)
+        | HirStmt::Raise { .. }
+        | HirStmt::Break { .. }
+        | HirStmt::Continue { .. }
+        | HirStmt::Assert { .. }
+        | HirStmt::Pass => {}
     }
 }
 
@@ -317,12 +396,14 @@ fn convert_method_while(
     class_field_types: &std::collections::HashMap<String, Type>,
     ret_type: &Type,
 ) -> Result<syn::Stmt> {
+    let mut loop_types = param_types.clone();
+    invalidate_bound_names_in_stmts(body, &mut loop_types);
     let cond = convert_condition_expr_with_class_fields(
         condition,
         type_mapper,
         is_classmethod,
         vararg_functions,
-        param_types,
+        &loop_types,
         class_field_types,
     )?;
     let body_block = convert_method_body_block(
@@ -330,7 +411,7 @@ fn convert_method_while(
         type_mapper,
         is_classmethod,
         vararg_functions,
-        param_types,
+        &loop_types,
         class_field_types,
         ret_type,
     )?;
@@ -357,6 +438,8 @@ fn convert_method_for(
     let target_pattern: syn::Pat = convert_for_target_pattern(target)?;
 
     let mut loop_param_types = param_types.clone();
+    invalidate_target_names(target, &mut loop_param_types);
+    invalidate_bound_names_in_stmts(body, &mut loop_param_types);
     let elem_type = infer_loop_element_type(iter, class_field_types);
 
     if let Some(elem_type) = elem_type {

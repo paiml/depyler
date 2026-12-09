@@ -686,12 +686,12 @@ impl ExprConverter {
         };
         match &cons.value {
             ast::Constant::None => {
-                let object = Box::new(Self::convert(*c.left.clone())?);
+                let object = Box::new(Self::convert(c.left.as_ref().clone())?);
                 let method = if is_positive { "is_none" } else { "is_some" }.to_string();
                 Ok(Some(HirExpr::MethodCall { object, method, args: vec![], kwargs: vec![] }))
             }
             ast::Constant::Bool(_) => {
-                let left = Box::new(Self::convert(*c.left.clone())?);
+                let left = Box::new(Self::convert(c.left.as_ref().clone())?);
                 let right = Box::new(Self::convert(c.comparators[0].clone())?);
                 let op = if is_positive { BinOp::Eq } else { BinOp::NotEq };
                 Ok(Some(HirExpr::Binary { op, left, right }))
