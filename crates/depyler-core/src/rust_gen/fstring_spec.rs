@@ -9,8 +9,9 @@ use crate::hir::fstring_format::{
     translate_for_kind_with_adapter, translate_python_format_spec, RadixKind, SpecAdapter,
     SpecValueKind,
 };
-use crate::hir::{BinOp, HirExpr, Literal, Type, UnaryOp};
+use crate::hir::{AssignTarget, BinOp, HirExpr, HirStmt, Literal, Type, UnaryOp};
 use anyhow::{bail, Result};
+use std::collections::HashMap;
 use syn::parse_quote;
 
 /// Declared type of a name, attribute, or function call, supplied by the calling codegen path.
@@ -50,6 +51,123 @@ pub(crate) fn apply_format_spec(
         SpecAdapter::Direct => arg,
     };
     Ok((placeholder, arg))
+}
+
+/// Update `local_types` after executing `stmt`.
+///
+/// A simple `Assign` to a symbol records its concrete annotation (if non-`Unknown`)
+/// or its `proven_type` under `local_types` (falling back to `fallback` for
+/// non-local expressions such as `self.<field>`), removing the entry if neither
+/// proves a format-spec type. Any other statement conservatively invalidates
+/// every name bound anywhere inside it.
+pub(crate) fn record_local_type(
+    stmt: &HirStmt,
+    local_types: &mut HashMap<String, Type>,
+    fallback: DeclaredType<'_>,
+) {
+    let HirStmt::Assign { target: AssignTarget::Symbol(name), type_annotation, value } = stmt
+    else {
+        invalidate_bound_names_in_stmt(stmt, local_types);
+        return;
+    };
+    let declared = |e: &HirExpr| match e {
+        HirExpr::Var(v) => local_types.get(v).cloned(),
+        _ => fallback(e),
+    };
+    let inferred = type_annotation
+        .as_ref()
+        .filter(|t| !matches!(t, Type::Unknown))
+        .cloned()
+        .or_else(|| proven_type(value, &declared));
+    if let Some(ty) = inferred {
+        local_types.insert(name.clone(), ty);
+    } else {
+        local_types.remove(name);
+    }
+}
+
+/// Remove every local variable name bound by `target` from `local_types`.
+pub(crate) fn invalidate_target_names(
+    target: &AssignTarget,
+    local_types: &mut HashMap<String, Type>,
+) {
+    match target {
+        AssignTarget::Symbol(name) => {
+            local_types.remove(name);
+        }
+        AssignTarget::Tuple(items) => {
+            for item in items {
+                invalidate_target_names(item, local_types);
+            }
+        }
+        AssignTarget::Index { .. } | AssignTarget::Attribute { .. } => {}
+    }
+}
+
+/// Conservatively invalidate every local name bound anywhere in `stmts`.
+pub(crate) fn invalidate_bound_names_in_stmts(
+    stmts: &[HirStmt],
+    local_types: &mut HashMap<String, Type>,
+) {
+    for stmt in stmts {
+        invalidate_bound_names_in_stmt(stmt, local_types);
+    }
+}
+
+/// Conservatively invalidate every local name bound anywhere in `stmt`.
+///
+/// Exhaustive field patterns on `While` and `For` ensure any future `else`
+/// clause added to the HIR becomes a compile error rather than a silent skip.
+pub(crate) fn invalidate_bound_names_in_stmt(
+    stmt: &HirStmt,
+    local_types: &mut HashMap<String, Type>,
+) {
+    match stmt {
+        HirStmt::Assign { target, .. } => invalidate_target_names(target, local_types),
+        HirStmt::If { then_body, else_body, .. } => {
+            invalidate_bound_names_in_stmts(then_body, local_types);
+            if let Some(else_stmts) = else_body {
+                invalidate_bound_names_in_stmts(else_stmts, local_types);
+            }
+        }
+        HirStmt::While { condition: _, body } => invalidate_bound_names_in_stmts(body, local_types),
+        HirStmt::For { target, iter: _, body } => {
+            invalidate_target_names(target, local_types);
+            invalidate_bound_names_in_stmts(body, local_types);
+        }
+        HirStmt::With { target, body, .. } => {
+            if let Some(name) = target {
+                local_types.remove(name);
+            }
+            invalidate_bound_names_in_stmts(body, local_types);
+        }
+        HirStmt::Try { body, handlers, orelse, finalbody } => {
+            invalidate_bound_names_in_stmts(body, local_types);
+            for handler in handlers {
+                if let Some(name) = &handler.name {
+                    local_types.remove(name);
+                }
+                invalidate_bound_names_in_stmts(&handler.body, local_types);
+            }
+            if let Some(stmts) = orelse {
+                invalidate_bound_names_in_stmts(stmts, local_types);
+            }
+            if let Some(stmts) = finalbody {
+                invalidate_bound_names_in_stmts(stmts, local_types);
+            }
+        }
+        HirStmt::Block(stmts) => invalidate_bound_names_in_stmts(stmts, local_types),
+        HirStmt::FunctionDef { name, .. } => {
+            local_types.remove(name);
+        }
+        HirStmt::Return(_)
+        | HirStmt::Expr(_)
+        | HirStmt::Raise { .. }
+        | HirStmt::Break { .. }
+        | HirStmt::Continue { .. }
+        | HirStmt::Assert { .. }
+        | HirStmt::Pass => {}
+    }
 }
 
 /// Infer a provable `str`, `int`, or `float` HIR `Type` for local bindings in direct rules.
@@ -177,5 +295,160 @@ fn signed_radix(arg: syn::Expr, radix: syn::Ident, digits: &str, prefix: &str) -
             impl_py_radix_unsigned!(u8, u16, u32, u64, u128, usize);
             IntoPyRadix::into_py_radix((#arg).clone())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hir::ExceptHandler;
+
+    fn assign(name: &str, value: HirExpr, type_annotation: Option<Type>) -> HirStmt {
+        HirStmt::Assign { target: AssignTarget::Symbol(name.to_string()), value, type_annotation }
+    }
+
+    #[test]
+    fn record_local_type_tracks_annotations_proven_values_and_invalidates_unknown() {
+        let mut locals = HashMap::from([("keep".to_string(), Type::Int)]);
+        let no_declared = |_: &HirExpr| None;
+
+        // Concrete annotation takes precedence.
+        record_local_type(
+            &assign("a", HirExpr::Var("x".into()), Some(Type::Float)),
+            &mut locals,
+            &no_declared,
+        );
+        assert_eq!(locals.get("a"), Some(&Type::Float));
+
+        // Unknown annotation falls back to proven_type.
+        record_local_type(
+            &assign("b", HirExpr::Literal(Literal::Int(7)), Some(Type::Unknown)),
+            &mut locals,
+            &no_declared,
+        );
+        assert_eq!(locals.get("b"), Some(&Type::Int));
+
+        // Reading another local and falling back to an external attribute resolver.
+        let with_attr = |e: &HirExpr| match e {
+            HirExpr::Attribute { attr, .. } if attr == "rate" => Some(Type::Float),
+            _ => None,
+        };
+        record_local_type(
+            &assign("copy_b", HirExpr::Var("b".into()), None),
+            &mut locals,
+            &with_attr,
+        );
+        assert_eq!(locals.get("copy_b"), Some(&Type::Int));
+        record_local_type(
+            &assign(
+                "r",
+                HirExpr::Attribute {
+                    value: Box::new(HirExpr::Var("self".into())),
+                    attr: "rate".into(),
+                },
+                None,
+            ),
+            &mut locals,
+            &with_attr,
+        );
+        assert_eq!(locals.get("r"), Some(&Type::Float));
+
+        // Rebinding to an unprovable expression removes the previous entry.
+        record_local_type(
+            &assign("a", HirExpr::Var("unknown".into()), None),
+            &mut locals,
+            &no_declared,
+        );
+        assert!(!locals.contains_key("a"));
+        assert_eq!(locals.get("keep"), Some(&Type::Int));
+    }
+
+    #[test]
+    fn invalidate_bound_names_covers_all_binding_statements() {
+        let mut locals: HashMap<String, Type> = [
+            "t1",
+            "t2",
+            "if_t",
+            "if_e",
+            "w",
+            "fi",
+            "fb",
+            "wt",
+            "wb",
+            "tb",
+            "eh",
+            "eb",
+            "to",
+            "tf",
+            "blk",
+            "fn_def",
+            "untouched",
+        ]
+        .into_iter()
+        .map(|k| (k.to_string(), Type::Int))
+        .collect();
+        let no_declared = |_: &HirExpr| None;
+        let lit = HirExpr::Literal(Literal::Int(1));
+
+        let stmts = vec![
+            HirStmt::Assign {
+                target: AssignTarget::Tuple(vec![
+                    AssignTarget::Symbol("t1".into()),
+                    AssignTarget::Symbol("t2".into()),
+                    AssignTarget::Index {
+                        base: Box::new(HirExpr::Var("arr".into())),
+                        index: Box::new(lit.clone()),
+                    },
+                    AssignTarget::Attribute {
+                        value: Box::new(HirExpr::Var("self".into())),
+                        attr: "f".into(),
+                    },
+                ]),
+                value: lit.clone(),
+                type_annotation: None,
+            },
+            HirStmt::If {
+                condition: lit.clone(),
+                then_body: vec![assign("if_t", lit.clone(), None)],
+                else_body: Some(vec![assign("if_e", lit.clone(), None)]),
+            },
+            HirStmt::While { condition: lit.clone(), body: vec![assign("w", lit.clone(), None)] },
+            HirStmt::For {
+                target: AssignTarget::Symbol("fi".into()),
+                iter: lit.clone(),
+                body: vec![assign("fb", lit.clone(), None)],
+            },
+            HirStmt::With {
+                context: lit.clone(),
+                target: Some("wt".into()),
+                body: vec![assign("wb", lit.clone(), None)],
+                is_async: false,
+            },
+            HirStmt::Try {
+                body: vec![assign("tb", lit.clone(), None)],
+                handlers: vec![ExceptHandler {
+                    exception_type: None,
+                    name: Some("eh".into()),
+                    body: vec![assign("eb", lit.clone(), None)],
+                }],
+                orelse: Some(vec![assign("to", lit.clone(), None)]),
+                finalbody: Some(vec![assign("tf", lit.clone(), None)]),
+            },
+            HirStmt::Block(vec![assign("blk", lit.clone(), None)]),
+            HirStmt::FunctionDef {
+                name: "fn_def".into(),
+                params: Box::new(smallvec::SmallVec::new()),
+                ret_type: Type::None,
+                body: vec![],
+                docstring: None,
+            },
+            HirStmt::Pass,
+        ];
+
+        for stmt in &stmts {
+            record_local_type(stmt, &mut locals, &no_declared);
+        }
+        assert_eq!(locals.len(), 1);
+        assert_eq!(locals.get("untouched"), Some(&Type::Int));
     }
 }
