@@ -314,7 +314,18 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         let arg_expr = inner_expr.to_rust_expr(self.ctx)?;
 
         if let Some(spec) = format_spec {
-            return self.convert_fstring_spec_part(inner_expr, spec, arg_expr);
+            let declared = |e: &HirExpr| match e {
+                HirExpr::Var(name) => self
+                    .ctx
+                    .var_types
+                    .get(name)
+                    .or_else(|| self.ctx.module_constant_types.get(name))
+                    .cloned(),
+                _ => None,
+            };
+            return crate::rust_gen::fstring_spec::apply_format_spec(
+                spec, inner_expr, &declared, arg_expr,
+            );
         }
 
         let is_argparse_option = self.fstring_is_argparse_option(inner_expr);
@@ -342,57 +353,6 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             "{}".to_string()
         };
         Ok((placeholder, final_arg))
-    }
-
-    fn convert_fstring_spec_part(
-        &self,
-        expr: &HirExpr,
-        spec: &str,
-        mut arg: syn::Expr,
-    ) -> Result<(String, syn::Expr)> {
-        if self.fstring_spec_on_path(expr) {
-            anyhow::bail!(
-                "Unsupported f-string format spec '{spec}' on a Path: Python raises TypeError here; format str(path) instead"
-            );
-        }
-        let (is_option, is_int) = self.fstring_spec_value_kind(expr);
-        if is_option {
-            // Python raises TypeError when a spec is applied to None
-            arg = parse_quote! {
-                (#arg).as_ref().expect("unsupported format string passed to NoneType.__format__")
-            };
-        }
-        // Rust ignores precision on integers, so `f` must see a float
-        if is_int && spec.ends_with(['f', 'F']) {
-            arg = parse_quote! { ((#arg).clone() as f64) };
-        }
-        crate::rust_gen::fstring_spec::apply_format_spec(spec, arg)
-    }
-
-    /// `(value is an Option, value or its payload is an int)`
-    fn fstring_spec_value_kind(&self, expr: &HirExpr) -> (bool, bool) {
-        if self.fstring_is_argparse_option(expr) {
-            return (true, false);
-        }
-        match expr {
-            HirExpr::Var(name) => match self.ctx.var_types.get(name) {
-                Some(Type::Optional(inner)) => (true, **inner == Type::Int),
-                other => (false, other == Some(&Type::Int)),
-            },
-            HirExpr::Call { func, .. } => {
-                (self.ctx.option_returning_functions.contains(func), func == "len")
-            }
-            _ => (false, false),
-        }
-    }
-
-    fn fstring_spec_on_path(&self, expr: &HirExpr) -> bool {
-        match expr {
-            HirExpr::MethodCall { object, method, .. } => {
-                Self::is_pathbuf_returning_method(method) && self.fstring_is_pathbuf(object)
-            }
-            _ => self.fstring_is_pathbuf(expr),
-        }
     }
 
     fn fstring_is_argparse_option(&self, expr: &HirExpr) -> bool {

@@ -14,6 +14,50 @@ pub const FSTRING_FORMAT_SENTINEL: &str = "__depyler_fstring_format";
 /// than AST body conversion silently dropping the statement.
 pub const DYNAMIC_SPEC_MARKER: &str = "{dynamic}";
 
+/// Marker stored when a `!r`/`!s`/`!a` conversion accompanies a format spec.
+pub const CONVERSION_SPEC_MARKER: &str = "{conversion}";
+
+/// The only Python value types a format spec is translated for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecValueKind {
+    Str,
+    Int,
+    Float,
+}
+
+/// Translate `spec` for a value of `kind`, allowing only combinations whose
+/// Rust output equals Python's.
+///
+/// ```
+/// use depyler_hir::hir::fstring_format::{translate_for_kind, SpecValueKind};
+///
+/// assert_eq!(translate_for_kind(".2f", SpecValueKind::Int).unwrap(), "{:.2}");
+/// assert!(translate_for_kind(">8", SpecValueKind::Float).is_err());
+/// ```
+pub fn translate_for_kind(spec: &str, kind: SpecValueKind) -> Result<String> {
+    let placeholder = translate_python_format_spec(spec)?;
+    if spec.is_empty() || kind_allows(&parse_python_format_spec(spec)?, kind) {
+        return Ok(placeholder);
+    }
+    bail!("Unsupported f-string format spec '{spec}' for a {kind:?} value: Rust std::fmt would not print what Python prints")
+}
+
+fn kind_allows(parsed: &ParsedFormatSpec, kind: SpecValueKind) -> bool {
+    let fixed_point = matches!(parsed.raw_ty, Some('f' | 'F'));
+    match kind {
+        SpecValueKind::Str => {
+            matches!(parsed.raw_ty, None | Some('s'))
+                && !parsed.has_sign
+                && !parsed.alternate
+                && !parsed.zero_pad
+                && parsed.align != Some('=')
+        }
+        SpecValueKind::Int if fixed_point => !parsed.alternate,
+        SpecValueKind::Int => matches!(parsed.raw_ty, None | Some('d' | 'x' | 'X' | 'b' | 'o')),
+        SpecValueKind::Float => fixed_point && !parsed.alternate,
+    }
+}
+
 /// Wrap an f-string expression with its raw Python format specification.
 pub fn wrap_fstring_format_spec(expr: HirExpr, format_spec: String) -> HirExpr {
     HirExpr::Call {
@@ -47,6 +91,9 @@ struct ParsedFormatSpec {
     width: String,
     precision: Option<String>,
     ty: Option<char>,
+    /// Type character as written, including ones Rust needs no marker for
+    raw_ty: Option<char>,
+    has_sign: bool,
 }
 
 /// Translate a Python PEP 3101 format specification into a Rust `std::fmt` placeholder.
@@ -67,6 +114,9 @@ pub fn translate_python_format_spec(spec: &str) -> Result<String> {
     if spec == DYNAMIC_SPEC_MARKER {
         bail!("Unsupported dynamic f-string format specification (nested expressions in format_spec are not supported)");
     }
+    if spec == CONVERSION_SPEC_MARKER {
+        bail!("Unsupported f-string conversion (!r/!s/!a) combined with a format spec");
+    }
     let parsed = parse_python_format_spec(spec)?;
     Ok(render_rust_placeholder(&parsed))
 }
@@ -79,11 +129,13 @@ fn parse_python_format_spec(spec: &str) -> Result<ParsedFormatSpec> {
     let (fill, align) = parse_fill_and_align(&chars, &mut pos, spec)?;
     out.fill = fill;
     out.align = align;
+    out.has_sign = matches!(chars.get(pos), Some('+' | '-'));
     out.sign = parse_sign(&chars, &mut pos, spec)?;
     parse_flags(&chars, &mut pos, spec, &mut out)?;
     out.width = parse_digits(&chars, &mut pos);
     reject_grouping(&chars, pos, spec)?;
     out.precision = parse_precision(&chars, &mut pos, spec)?;
+    out.raw_ty = chars.get(pos).copied();
     out.ty = parse_type(&chars, pos, spec, &mut out.precision)?;
     Ok(out)
 }

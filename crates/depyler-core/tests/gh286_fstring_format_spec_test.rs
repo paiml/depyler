@@ -213,25 +213,6 @@ fn test_gh286_fixed_point_on_int_matches_python() {
 }
 
 #[test]
-fn test_gh286_optional_value_with_spec_compiles() {
-    run_generated(
-        "from typing import Optional\n\ndef opt(x: Optional[float]) -> str:\n    return f\"{x:.2f}\"\n",
-        "    assert_eq!(generated::opt(Some(3.14159).into()), \"3.14\");",
-    );
-}
-
-#[test]
-fn test_gh286_argparse_option_with_spec_unwraps() {
-    let code = transpile(
-        "import argparse\n\ndef main():\n    parser = argparse.ArgumentParser()\n    parser.add_argument(\"--rate\", type=float)\n    args = parser.parse_args()\n    print(f\"{args.rate:.2f}\")\n",
-    );
-    assert!(
-        code.contains("NoneType.__format__"),
-        "Option<f64> must be unwrapped before applying the spec:\n{code}"
-    );
-}
-
-#[test]
 fn test_gh286_specs_rust_cannot_reproduce_are_refused() {
     for (label, py, needle) in [
         ("precision without type", "def f(x: float) -> str:\n    return f\"{x:.3}\"\n", ".3f"),
@@ -246,7 +227,7 @@ fn test_gh286_specs_rust_cannot_reproduce_are_refused() {
         (
             "path spec",
             "from pathlib import Path\n\ndef f(p: Path) -> str:\n    return f\"{p:>20}\"\n",
-            "Path",
+            "str, int or float",
         ),
     ] {
         match try_transpile(py) {
@@ -257,9 +238,85 @@ fn test_gh286_specs_rust_cannot_reproduce_are_refused() {
 }
 
 #[test]
-fn test_gh286_narrowed_optional_with_spec_compiles() {
+fn test_gh286_computed_numbers_with_fixed_point_match_python() {
     run_generated(
-        "from typing import Optional\n\ndef opt(x: Optional[float]) -> str:\n    if x is not None:\n        return f\"{x:.2f}\"\n    return \"none\"\n",
-        "    assert_eq!(generated::opt(&Some(3.14159)), \"3.14\");\n    assert_eq!(generated::opt(&None), \"none\");",
+        "def calc(n: int, x: float) -> str:\n    return f\"{n * 2:.2f}|{3:.1f}|{-n:.1f}|{n + x:.2f}|{len('ab'):.1f}|{n / 2:.2f}|{n // 2:.1f}|{n % 3:F}|{n - 7:+05d}\"\n",
+        "    assert_eq!(generated::calc(5, 0.5), \"10.00|3.0|-5.0|5.50|2.0|2.50|2.0|2.000000|-0002\");",
     );
+}
+
+/// Expected strings are Python 3 output of the same f-string for each value.
+#[test]
+fn test_gh286_non_finite_floats_match_python() {
+    run_generated(
+        "def g(x: float) -> str:\n    return f\"{x:.2f}|{x:+.2f}|{x:08.2f}|{x:*^9.2f}|{x:F}|{x:+08.2F}\"\n",
+        "    assert_eq!(generated::g(f64::NAN), \"nan|+nan|00000nan|***nan***|NAN|+0000NAN\");\n    \
+         assert_eq!(generated::g(-f64::NAN), \"nan|+nan|00000nan|***nan***|NAN|+0000NAN\");\n    \
+         assert_eq!(generated::g(f64::INFINITY), \"inf|+inf|00000inf|***inf***|INF|+0000INF\");\n    \
+         assert_eq!(generated::g(f64::NEG_INFINITY), \"-inf|-inf|-0000inf|**-inf***|-INF|-0000INF\");\n    \
+         assert_eq!(generated::g(-3.14159), \"-3.14|-3.14|-0003.14|**-3.14**|-3.141590|-0003.14\");\n    \
+         assert_eq!(generated::g(2.5), \"2.50|+2.50|00002.50|**2.50***|2.500000|+0002.50\");",
+    );
+}
+
+#[test]
+fn test_gh286_class_method_fixed_point_on_int_matches_python() {
+    run_generated(
+        "class R:\n    def __init__(self, v: int):\n        self.v = v\n\n    def render(self, n: int) -> str:\n        return f\"{n:.2f}|{self.v:.1f}|{n * 2:.2f}\"\n",
+        "    assert_eq!(generated::R::new(3).render(5), \"5.00|3.0|10.00\");",
+    );
+}
+
+#[test]
+fn test_gh286_unproven_or_disallowed_values_are_refused() {
+    let func = |params: &str, body: &str| {
+        format!("from typing import Optional, List\nfrom pathlib import Path\n\ndef f({params}) -> str:\n    return f\"{body}\"\n")
+    };
+    let method = |params: &str, body: &str| {
+        format!("class R:\n    def __init__(self, on: bool):\n        self.on = on\n\n    def render(self, {params}) -> str:\n        return f\"{body}\"\n")
+    };
+    for (label, py) in [
+        ("bool width", func("b: bool", "{b:>5}")),
+        ("bool precision", func("b: bool", "{b:.3f}")),
+        ("bool literal", func("", "{True:>5}")),
+        ("unannotated", func("v", "{v:>5}")),
+        ("optional", func("v: Optional[float]", "{v:.2f}")),
+        ("list", func("v: List[int]", "{v:>5}")),
+        ("path", func("v: Path", "{v:>20}")),
+        ("subscript", func("v: List[int]", "{v[0]:.2f}")),
+        ("method call", func("v: str", "{v.upper():>5}")),
+        ("float without type", func("v: float", "{v:>8}")),
+        ("float as hex", func("v: float", "{v:x}")),
+        ("int as str", func("v: int", "{v:s}")),
+        ("str with sign", func("v: str", "{v:+}")),
+        ("str zero flag", func("v: str", "{v:05}")),
+        ("str as float", func("v: str", "{v:.2f}")),
+        ("alternate float", func("v: float", "{v:#.0f}")),
+        ("repr with spec", func("v: str", "{v!r:>8}")),
+        ("str conversion with spec", func("v: int", "{v!s:>8}")),
+        ("ascii conversion with spec", func("v: str", "{v!a:>8}")),
+        ("class bool field", method("", "{self.on:>5}")),
+        ("class unknown param", method("v", "{v:>5}")),
+        ("class repr", method("v: str", "{v!r:>8}")),
+    ] {
+        match try_transpile(&py) {
+            Ok(code) => panic!("{label} must be refused, got:\n{code}"),
+            Err(e) => assert!(
+                e.contains("Unsupported f-string"),
+                "{label}: refused for an unrelated reason: {e}"
+            ),
+        }
+    }
+    // The same shapes with a provable value type are accepted, so the
+    // refusals above come from the value type, not from the harness.
+    for (label, py) in [
+        ("int width", func("b: int", "{b:>5}")),
+        ("str width", func("v: str", "{v:>8}")),
+        ("float fixed", func("v: float", "{v:.2f}")),
+        ("class int field", method("n: int", "{n:>5}")),
+    ] {
+        if let Err(e) = try_transpile(&py) {
+            panic!("{label} must transpile: {e}");
+        }
+    }
 }

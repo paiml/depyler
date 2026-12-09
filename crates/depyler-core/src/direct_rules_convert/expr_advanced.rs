@@ -214,6 +214,20 @@ impl<'a> ExprConverter<'a> {
         Ok(parse_quote! { #value_expr.await })
     }
 
+    /// Declared type of a parameter or `self.field`, for f-string format specs
+    fn declared_type(&self, expr: &HirExpr) -> Option<Type> {
+        match expr {
+            HirExpr::Var(name) => self.param_types.get(name).cloned(),
+            HirExpr::Attribute { value, attr } => match value.as_ref() {
+                HirExpr::Var(object) if object == "self" => {
+                    self.class_field_types.get(attr).cloned()
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// DEPYLER-0513: Convert F-string to format!() macro
     ///
     /// Handles Python f-strings like `f"Hello {name}"` → `format!("Hello {}", name)`
@@ -263,7 +277,10 @@ impl<'a> ExprConverter<'a> {
                     let arg_expr = self.convert(inner_expr)?;
                     let (placeholder, arg_expr) = match format_spec {
                         Some(spec) => {
-                            crate::rust_gen::fstring_spec::apply_format_spec(spec, arg_expr)?
+                            let declared = |e: &HirExpr| self.declared_type(e);
+                            crate::rust_gen::fstring_spec::apply_format_spec(
+                                spec, inner_expr, &declared, arg_expr,
+                            )?
                         }
                         None => ("{}".to_string(), arg_expr),
                     };

@@ -955,7 +955,10 @@ impl ExprConverter {
         let Some(spec_expr) = fv.format_spec else {
             return Ok(expr);
         };
-        let spec = Self::extract_fstring_format_spec(*spec_expr)?;
+        let mut spec = Self::extract_fstring_format_spec(*spec_expr)?;
+        if !spec.is_empty() && fv.conversion != ast::ConversionFlag::None {
+            spec = fstring_format::CONVERSION_SPEC_MARKER.to_string();
+        }
         if spec.is_empty() {
             Ok(expr)
         } else {
