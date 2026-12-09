@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: paiml/.github/.github/workflows/sovereign-ci.yml@main
+    uses: paiml/.github/.github/workflows/sovereign-ci.yml@63b915eb1073a5dea780ed10a08d3204b6bd27ea # main
     with:
       repo: ${{ github.event.repository.name }}
       runs_on: '["self-hosted","clean-room","X64"]'
