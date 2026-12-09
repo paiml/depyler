@@ -340,6 +340,12 @@ mod tests {
         );
         assert_eq!(locals.get("copy_b"), Some(&Type::Int));
         record_local_type(
+            &assign("s", HirExpr::Literal(Literal::String("ok".into())), None),
+            &mut locals,
+            &with_attr,
+        );
+        assert_eq!(locals.get("s"), Some(&Type::String));
+        record_local_type(
             &assign(
                 "r",
                 HirExpr::Attribute {
@@ -353,12 +359,47 @@ mod tests {
         );
         assert_eq!(locals.get("r"), Some(&Type::Float));
 
-        // Rebinding to an unprovable expression removes the previous entry.
+        // Rebinding to an unprovable attribute removes the previous entry and exercises fallback None.
         record_local_type(
-            &assign("a", HirExpr::Var("unknown".into()), None),
+            &assign(
+                "a",
+                HirExpr::Attribute {
+                    value: Box::new(HirExpr::Var("self".into())),
+                    attr: "other".into(),
+                },
+                None,
+            ),
             &mut locals,
-            &no_declared,
+            &with_attr,
         );
+        record_local_type(
+            &assign(
+                "s_cat",
+                HirExpr::Binary {
+                    op: BinOp::Add,
+                    left: Box::new(HirExpr::Literal(Literal::String("a".into()))),
+                    right: Box::new(HirExpr::Literal(Literal::String("b".into()))),
+                },
+                None,
+            ),
+            &mut locals,
+            &with_attr,
+        );
+        assert_eq!(locals.get("s_cat"), Some(&Type::String));
+        record_local_type(
+            &assign(
+                "s_mix",
+                HirExpr::Binary {
+                    op: BinOp::Add,
+                    left: Box::new(HirExpr::Literal(Literal::String("a".into()))),
+                    right: Box::new(HirExpr::Literal(Literal::Int(1))),
+                },
+                None,
+            ),
+            &mut locals,
+            &with_attr,
+        );
+        assert!(!locals.contains_key("s_mix"));
         assert!(!locals.contains_key("a"));
         assert_eq!(locals.get("keep"), Some(&Type::Int));
     }
