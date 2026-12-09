@@ -1,0 +1,57 @@
+id: GH-286
+title: "Preserve and translate Python f-string format specifications to Rust std::fmt"
+description: |
+  Python f-string format specifications (e.g. f"{rate:.3f}", f"{n:05d}", f"{s:>10}",
+  f"{n:#x}") were silently dropped during AST-to-HIR conversion in
+  ast_bridge/converters.rs::convert_fstring (ignoring ExprFormattedValue.format_spec)
+  and emitted as bare `{}` placeholders in rust_gen and direct_rules_convert codegen.
+
+priority: P2
+type: bug
+status: in_progress
+github_issue: 286
+parent_issue: 279
+
+contract:
+  function: translate_python_format_spec
+  file: crates/depyler-hir/src/hir/fstring_format.rs
+  preconditions:
+    - "input is a Python PEP 3101 format_spec string extracted from ExprFormattedValue.format_spec"
+  postconditions:
+    - "empty format_spec produces bare `{}` placeholder (existing plain f-string behavior preserved)"
+    - "fixed-point float specs (e.g. `.3f`, `8.2f`, `f`) translate to Rust precision specs (`{:.3}`, `{:8.2}`, `{:.6}`)"
+    - "integer base specs (`x`, `X`, `b`, `o`, `d`) translate to Rust (`{:x}`, `{:X}`, `{:b}`, `{:o}`, `{}`)"
+    - "alignment (`<`, `>`, `^`), optional fill char, width, zero-padding (`0`), sign (`+`), and alternate form (`#`) are preserved in valid Rust std::fmt order"
+    - "unsupported Python format specs (e.g. `,`, `_`, `%`, space sign, dynamic nested specs) return Err rather than silently dropping the spec"
+    - "allowlist: a spec is emitted only for a value provably str, int or float; bool, Optional, Path, containers and unknown types return Err"
+    - "specs Rust cannot reproduce (`e`/`E`, precision without `f`/`s`, `0` flag with explicit alignment, float without `f`, any `!r`/`!s`/`!a` with a spec) return Err"
+    - "`x`/`X`/`b`/`o` print sign and magnitude for negative integers, with Python's `0X` prefix for `#X`; `.Nf` on an int casts to f64"
+    - "generated Rust code compiles cleanly with rustc and formats values matching Python output"
+  invariants:
+    - "variable usage, DCE, parameter usage, and argparse field discovery still see expressions wrapped with format specs"
+    - "rust code formatter (format.rs) does not corrupt format specifiers inside string literals (e.g. `{:->10}`)"
+  verification_level: L2
+  tests:
+    - test_gh286_float_precision_3f
+    - test_gh286_integer_bases
+    - test_gh286_zero_padding
+    - test_gh286_alignment_width_and_fill
+    - test_gh286_sign_and_alternate_form
+    - test_gh286_string_specs
+    - test_gh286_signed_radix_matches_python
+    - test_gh286_class_method_signed_radix
+    - test_gh286_fixed_point_on_int_matches_python
+    - test_gh286_computed_numbers_with_fixed_point_match_python
+    - test_gh286_non_finite_floats_match_python
+    - test_gh286_class_method_fixed_point_on_int_matches_python
+    - test_gh286_class_method_local_variable_matches_python
+    - test_gh286_literal_braces_print_and_dce_with_spec
+    - test_gh286_literal_only_fstring_with_braces
+    - test_gh286_class_method_rebinding_invalidates_local_type
+    - test_gh286_differential_against_python3
+    - test_gh286_unproven_or_disallowed_values_are_refused
+    - test_gh286_specs_rust_cannot_reproduce_are_refused
+    - test_gh286_plain_fstring_unchanged
+    - test_gh286_class_method_direct_rules
+    - test_gh286_unsupported_specs_fail_explicitly
+    - test_gh286_generated_rust_compiles_and_matches_python

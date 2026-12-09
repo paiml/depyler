@@ -828,8 +828,8 @@ fn test_fstring_expression() {
 
 #[test]
 fn test_fstring_format_spec() {
-    let code = transpile(r#"x = f"{value:.2f}""#);
-    assert!(code.contains("format!") || code.contains("value"));
+    let code = transpile("value = 3.14159\nx = f\"{value:.2f}\"");
+    assert!(code.contains("format!") && code.contains(":.2"));
 }
 
 // ============================================================================
@@ -1922,7 +1922,7 @@ fn test_fstring_arithmetic() {
 
 #[test]
 fn test_fstring_float_format() {
-    assert!(transpile_ok("x = f'{value:.2f}'"));
+    assert!(transpile_ok("value = 3.14159\nx = f'{value:.2f}'"));
 }
 
 #[test]

@@ -16,6 +16,7 @@ mod error_gen;
 mod expr_gen;
 mod expr_gen_instance_methods; // DEPYLER-COVERAGE-95: Instance method handlers split from expr_gen
 mod format;
+pub(crate) mod fstring_spec; // GH-286: f-string format specs
 pub mod func_gen; // DEPYLER-0518: Made public for type inference from lifetime_analysis
 #[path = "rust_gen/func_gen_helpers.rs"]
 pub mod func_gen_helpers; // DEPYLER-COVERAGE-95: Extracted pure helpers for testability
@@ -545,6 +546,35 @@ pub fn generate_rust_file(
     generate_rust_file_internal(module, type_mapper, std::collections::HashMap::new())
 }
 
+/// DEPYLER-1060: Pre-register module-level constant types BEFORE function conversion
+fn register_module_constant_types(module: &HirModule, ctx: &mut CodeGenContext) {
+    for constant in &module.constants {
+        let const_type = match &constant.value {
+            HirExpr::Dict(_) => Some(Type::Dict(Box::new(Type::Unknown), Box::new(Type::Unknown))),
+            HirExpr::List(_) => Some(Type::List(Box::new(Type::Unknown))),
+            HirExpr::Set(_) => Some(Type::Set(Box::new(Type::Unknown))),
+            HirExpr::Literal(Literal::Int(_)) => Some(Type::Int),
+            HirExpr::Literal(Literal::Float(_)) => Some(Type::Float),
+            HirExpr::Literal(Literal::String(_)) => Some(Type::String),
+            HirExpr::Literal(Literal::Bool(_)) => Some(Type::Bool),
+            _ => {
+                if let Some(ty) = &constant.type_annotation {
+                    if !matches!(ty, Type::Unknown) {
+                        Some(ty.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(t) = const_type {
+            ctx.module_constant_types.insert(constant.name.clone(), t);
+        }
+    }
+}
+
 /// DEPYLER-1133: Internal implementation that accepts pre-seeded var_types
 ///
 /// This is the "Restoration of Truth" - when called with Oracle-learned types,
@@ -579,32 +609,7 @@ fn generate_rust_file_internal(
     }
 
     // Phase 4: Convert module-level constants type registration
-    // DEPYLER-1060: Pre-register module-level constant types BEFORE function conversion
-    for constant in &module.constants {
-        let const_type = match &constant.value {
-            HirExpr::Dict(_) => Some(Type::Dict(Box::new(Type::Unknown), Box::new(Type::Unknown))),
-            HirExpr::List(_) => Some(Type::List(Box::new(Type::Unknown))),
-            HirExpr::Set(_) => Some(Type::Set(Box::new(Type::Unknown))),
-            HirExpr::Literal(Literal::Int(_)) => Some(Type::Int),
-            HirExpr::Literal(Literal::Float(_)) => Some(Type::Float),
-            HirExpr::Literal(Literal::String(_)) => Some(Type::String),
-            HirExpr::Literal(Literal::Bool(_)) => Some(Type::Bool),
-            _ => {
-                if let Some(ty) = &constant.type_annotation {
-                    if !matches!(ty, Type::Unknown) {
-                        Some(ty.clone())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-        };
-        if let Some(t) = const_type {
-            ctx.module_constant_types.insert(constant.name.clone(), t);
-        }
-    }
+    register_module_constant_types(module, &mut ctx);
 
     // Phase 5: Convert classes and functions
     let (classes, adt_child_to_parent) = class_gen::convert_classes_to_rust(
