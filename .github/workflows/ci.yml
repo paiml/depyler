@@ -23,9 +23,10 @@ concurrency:
 
 jobs:
   ci:
-    uses: paiml/.github/.github/workflows/sovereign-ci.yml@main
+    uses: paiml/.github/.github/workflows/sovereign-ci.yml@63b915eb1073a5dea780ed10a08d3204b6bd27ea
     with:
       repo: ${{ github.event.repository.name }}
+      runs_on: '["self-hosted","clean-room","X64"]'
     secrets: inherit
 
   release-hygiene:
@@ -41,6 +42,10 @@ jobs:
         run: |
           bash scripts/test-release-workflow.sh --self-test
           bash scripts/test-release-workflow.sh
+      - name: Verify ci.yml SHA pin and X64 runner label
+        run: |
+          bash scripts/check-ci-x64-pin.sh --self-test
+          bash scripts/check-ci-x64-pin.sh
 
   # Top-level gate: org ruleset requires a check context named exactly "gate".
   # The reusable workflow produces "ci / gate" (prefixed by this job name),
