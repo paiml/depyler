@@ -26,6 +26,7 @@ jobs:
     uses: paiml/.github/.github/workflows/sovereign-ci.yml@main
     with:
       repo: ${{ github.event.repository.name }}
+      runs_on: '["self-hosted","clean-room","X64"]'
     secrets: inherit
 
   release-hygiene:
