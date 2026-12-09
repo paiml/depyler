@@ -410,6 +410,22 @@ fn test_gh286_free_function_rebinding_invalidates_local_type() {
             "free-fn self-referential rebinding to str then float spec",
             "def fmt() -> str:\n    total = 1.5\n    total = f\"{total:.2f}\"\n    return f\"{total:.2f}\"\n",
         ),
+        (
+            "free-fn nested def reading outer typed local",
+            "def outer() -> str:\n    total = 1.5\n    def inner(x: int) -> str:\n        return f\"{total:.2f}\"\n    return inner(1)\n",
+        ),
+        (
+            "free-fn nested def shadowing outer typed local",
+            "def outer() -> str:\n    total = 1.5\n    def total() -> int:\n        return 1\n    return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn with-no-target body rebinding",
+            "def fmt(ctx) -> str:\n    total = 1.5\n    with ctx:\n        total = \"abc\"\n    return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn chained assignment block rebinding to str",
+            "def fmt() -> str:\n    a = b = 1.5\n    a = b = \"abc\"\n    return f\"{a:.2f}\"\n",
+        ),
     ] {
         match try_transpile(py) {
             Ok(code) => panic!("{label} must be refused, got:\n{code}"),
@@ -420,9 +436,11 @@ fn test_gh286_free_function_rebinding_invalidates_local_type() {
         }
     }
 
-    // Positive controls: branch-local rebinding does NOT leak from `then` into `else`,
-    // and untouched float locals/constants remain accepted.
-    let positive = r#"
+    // Positive controls (each transpiled independently so format assertions cannot cross-match):
+    // 1. Branch-local rebinding does NOT leak from `then` into `else`, and unshadowed module
+    //    constants remain usable.
+    let else_isolated = transpile(
+        r#"
 RATE = 1.5
 
 def fmt_else_isolated(flag: bool) -> str:
@@ -432,15 +450,62 @@ def fmt_else_isolated(flag: bool) -> str:
         return total
     else:
         return f"{total:.2f}|{RATE:.1f}"
+"#,
+    );
+    assert!(
+        else_isolated.contains("{:.2}"),
+        "else branch must preserve pre-if float type: {else_isolated}"
+    );
+    assert!(
+        else_isolated.contains("{:.1}"),
+        "unshadowed module constant must remain usable: {else_isolated}"
+    );
 
+    // 2. Self-referential assignment evaluates RHS under pre-assignment float type.
+    let self_rebind = transpile(
+        r#"
 def fmt_self_rebind() -> str:
     total = 1.5
-    total = f"{total:.2f}"
+    total = f"{total:.3f}"
     return total
-"#;
-    let rust = transpile(positive);
-    assert!(rust.contains("{:.2}"), "else branch must preserve pre-if float type: {rust}");
-    assert!(rust.contains("{:.1}"), "unshadowed module constant must remain usable: {rust}");
+"#,
+    );
+    assert!(
+        self_rebind.contains("{:.3}"),
+        "RHS of self-rebind must see pre-assignment float type: {self_rebind}"
+    );
+
+    // 3. Nested def with its own typed param, `with` without target preserving outer locals,
+    //    chained assignment (`HirStmt::Block`), and async helper/main functions.
+    let nested_and_with = transpile(
+        r#"
+def outer(ctx) -> str:
+    keep = 2.5
+    a = b = 3.5
+    def inner(n: int) -> str:
+        return f"{n:05d}"
+    with ctx:
+        other = "x"
+    return f"{keep:.2f}|{a:.1f}|{b:.1f}"
+"#,
+    );
+    assert!(nested_and_with.contains("{:05}"), "nested fn param spec must work: {nested_and_with}");
+    assert!(
+        nested_and_with.contains("{:.2}") && nested_and_with.contains("{:.1}"),
+        "untouched outer locals and chained assignments must remain proven: {nested_and_with}"
+    );
+
+    let async_fns = transpile(
+        r#"
+async def helper(x: float) -> str:
+    return f"{x:.2f}"
+
+async def main() -> str:
+    y = 1.5
+    return f"{y:.4f}"
+"#,
+    );
+    assert!(async_fns.contains("{:.2}") && async_fns.contains("{:.4}"), "async fns: {async_fns}");
 }
 
 #[test]

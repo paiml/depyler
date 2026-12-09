@@ -246,6 +246,7 @@ fn emit_non_generator_function(
 impl RustCodeGen for HirFunction {
     fn to_rust_tokens(&self, ctx: &mut CodeGenContext) -> Result<proc_macro2::TokenStream> {
         ctx.var_types.clear();
+        ctx.fstring_local_types.clear();
         ctx.type_substitutions.clear();
         ctx.slice_params.clear();
 

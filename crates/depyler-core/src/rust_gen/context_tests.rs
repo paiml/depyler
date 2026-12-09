@@ -489,3 +489,49 @@ fn test_exit_scope_on_empty_does_not_panic() {
     ctx.declared_vars.clear();
     ctx.exit_scope(); // should not panic
 }
+
+#[test]
+fn test_fstring_local_types_scope_stack_and_fallback() {
+    let mut ctx = CodeGenContext::default();
+
+    // Empty stack: push_fstring_scope_clone is a no-op and lookup falls back to var_types.
+    ctx.push_fstring_scope_clone();
+    assert!(ctx.fstring_local_types.is_empty());
+    ctx.var_types.insert("legacy".to_string(), Type::Float);
+    assert_eq!(ctx.lookup_fstring_var_type("legacy"), Some(Type::Float));
+
+    // Active function frame ignores var_types and seeds only concrete (non-Unknown) params.
+    let params = vec![
+        crate::hir::HirParam::new("rate".to_string(), Type::Float),
+        crate::hir::HirParam::new("dyn_arg".to_string(), Type::Unknown),
+    ];
+    ctx.push_fstring_param_scope(&params);
+    assert_eq!(ctx.lookup_fstring_var_type("rate"), Some(Type::Float));
+    assert_eq!(ctx.lookup_fstring_var_type("dyn_arg"), None);
+    assert_eq!(ctx.lookup_fstring_var_type("legacy"), None);
+
+    // enter_scope / exit_scope isolates branch mutations cleanly.
+    ctx.enter_scope();
+    if let Some(frame) = ctx.fstring_local_types.last_mut() {
+        frame.insert("rate".to_string(), Type::String);
+    }
+    assert_eq!(ctx.lookup_fstring_var_type("rate"), Some(Type::String));
+    ctx.exit_scope();
+    assert_eq!(ctx.lookup_fstring_var_type("rate"), Some(Type::Float));
+
+    // push_fstring_scope_clone isolates without altering declared_vars.
+    let declared_depth = ctx.declared_vars.len();
+    ctx.push_fstring_scope_clone();
+    assert_eq!(ctx.declared_vars.len(), declared_depth);
+    if let Some(frame) = ctx.fstring_local_types.last_mut() {
+        frame.remove("rate");
+    }
+    assert_eq!(ctx.lookup_fstring_var_type("rate"), None);
+    ctx.pop_fstring_scope();
+    assert_eq!(ctx.lookup_fstring_var_type("rate"), Some(Type::Float));
+
+    // Popping the function frame restores the empty fallback.
+    ctx.pop_fstring_scope();
+    assert!(ctx.fstring_local_types.is_empty());
+    assert_eq!(ctx.lookup_fstring_var_type("legacy"), Some(Type::Float));
+}
