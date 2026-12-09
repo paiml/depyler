@@ -9,8 +9,9 @@ use crate::hir::fstring_format::{
     translate_for_kind_with_adapter, translate_python_format_spec, RadixKind, SpecAdapter,
     SpecValueKind,
 };
-use crate::hir::{BinOp, HirExpr, Literal, Type, UnaryOp};
+use crate::hir::{AssignTarget, BinOp, HirExpr, HirStmt, Literal, Type, UnaryOp};
 use anyhow::{bail, Result};
+use std::collections::HashMap;
 use syn::parse_quote;
 
 /// Declared type of a name, attribute, or function call, supplied by the calling codegen path.
@@ -58,6 +59,124 @@ pub(crate) fn proven_type(value: &HirExpr, declared: DeclaredType<'_>) -> Option
         SpecValueKind::Str => Some(Type::String),
         SpecValueKind::Int => Some(Type::Int),
         SpecValueKind::Float => Some(Type::Float),
+    }
+}
+
+/// Update `local_types` after executing `stmt`: records proven `str`/`int`/`float`
+/// assignments (or removes overwritten/unproven targets) and invalidates any
+/// names bound inside control-flow statements.
+pub(crate) fn record_local_type(
+    stmt: &HirStmt,
+    local_types: &mut HashMap<String, Type>,
+    fallback_lookup: DeclaredType<'_>,
+) {
+    let HirStmt::Assign { target: AssignTarget::Symbol(name), type_annotation, value } = stmt
+    else {
+        invalidate_bound_names_in_stmt(stmt, local_types);
+        return;
+    };
+    let declared = |e: &HirExpr| match e {
+        HirExpr::Var(v) => local_types.get(v).cloned().or_else(|| fallback_lookup(e)),
+        _ => fallback_lookup(e),
+    };
+    let inferred = type_annotation
+        .as_ref()
+        .filter(|t| !matches!(t, Type::Unknown))
+        .cloned()
+        .or_else(|| proven_type(value, &declared));
+    if let Some(ty) = inferred {
+        local_types.insert(name.clone(), ty);
+    } else {
+        local_types.remove(name);
+    }
+}
+
+/// Remove all variable names bound by `target` from `local_types`.
+pub(crate) fn invalidate_target_names(
+    target: &AssignTarget,
+    local_types: &mut HashMap<String, Type>,
+) {
+    match target {
+        AssignTarget::Symbol(name) => {
+            local_types.remove(name);
+        }
+        AssignTarget::Tuple(items) => {
+            for item in items {
+                invalidate_target_names(item, local_types);
+            }
+        }
+        AssignTarget::Index { .. } | AssignTarget::Attribute { .. } => {}
+    }
+}
+
+/// Remove all variable names bound anywhere inside `stmts` from `local_types`.
+pub(crate) fn invalidate_bound_names_in_stmts(
+    stmts: &[HirStmt],
+    local_types: &mut HashMap<String, Type>,
+) {
+    for stmt in stmts {
+        invalidate_bound_names_in_stmt(stmt, local_types);
+    }
+}
+
+/// Remove all variable names bound by `stmt` (recursively across branches,
+/// loops, handlers, context managers, and nested defs) from `local_types`.
+///
+/// Uses exhaustive field patterns on `While` and `For` so adding an `orelse`
+/// clause to `HirStmt` in the future is a compile error rather than a silent skip.
+pub(crate) fn invalidate_bound_names_in_stmt(
+    stmt: &HirStmt,
+    local_types: &mut HashMap<String, Type>,
+) {
+    match stmt {
+        HirStmt::Assign { target, value: _, type_annotation: _ } => {
+            invalidate_target_names(target, local_types);
+        }
+        HirStmt::If { condition: _, then_body, else_body } => {
+            invalidate_bound_names_in_stmts(then_body, local_types);
+            if let Some(else_stmts) = else_body {
+                invalidate_bound_names_in_stmts(else_stmts, local_types);
+            }
+        }
+        HirStmt::While { condition: _, body } => {
+            invalidate_bound_names_in_stmts(body, local_types);
+        }
+        HirStmt::For { target, iter: _, body } => {
+            invalidate_target_names(target, local_types);
+            invalidate_bound_names_in_stmts(body, local_types);
+        }
+        HirStmt::With { context: _, target, body, is_async: _ } => {
+            if let Some(name) = target {
+                local_types.remove(name);
+            }
+            invalidate_bound_names_in_stmts(body, local_types);
+        }
+        HirStmt::Try { body, handlers, orelse, finalbody } => {
+            invalidate_bound_names_in_stmts(body, local_types);
+            for handler in handlers {
+                if let Some(name) = &handler.name {
+                    local_types.remove(name);
+                }
+                invalidate_bound_names_in_stmts(&handler.body, local_types);
+            }
+            if let Some(stmts) = orelse {
+                invalidate_bound_names_in_stmts(stmts, local_types);
+            }
+            if let Some(stmts) = finalbody {
+                invalidate_bound_names_in_stmts(stmts, local_types);
+            }
+        }
+        HirStmt::Block(stmts) => invalidate_bound_names_in_stmts(stmts, local_types),
+        HirStmt::FunctionDef { name, params: _, ret_type: _, body: _, docstring: _ } => {
+            local_types.remove(name);
+        }
+        HirStmt::Return(_)
+        | HirStmt::Expr(_)
+        | HirStmt::Raise { .. }
+        | HirStmt::Break { .. }
+        | HirStmt::Continue { .. }
+        | HirStmt::Assert { .. }
+        | HirStmt::Pass => {}
     }
 }
 

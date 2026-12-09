@@ -352,6 +352,98 @@ fn test_gh286_class_method_rebinding_invalidates_local_type() {
 }
 
 #[test]
+fn test_gh286_free_function_rebinding_invalidates_local_type() {
+    for (label, py) in [
+        (
+            "free-fn sequential rebinding to str",
+            "def fmt() -> str:\n    total = 1.5\n    total = \"abc\"\n    return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn sequential rebinding to unproven",
+            "def fmt(x) -> str:\n    total = 1.5\n    total = x\n    return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn if-branch rebinding",
+            "def fmt(flag: bool) -> str:\n    total = 1.5\n    if flag:\n        total = \"abc\"\n    return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn else-branch rebinding",
+            "def fmt(flag: bool) -> str:\n    total = 1.5\n    if flag:\n        pass\n    else:\n        total = \"abc\"\n    return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn while-loop rebinding",
+            "def fmt(flag: bool) -> str:\n    total = 1.5\n    while flag:\n        total = \"abc\"\n        break\n    return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn while-loop body uses pre-loop var rebound in same loop",
+            "def fmt(flag: bool) -> str:\n    total = 1.5\n    out = \"\"\n    while flag:\n        out = f\"{total:.2f}\"\n        total = \"abc\"\n        break\n    return out\n",
+        ),
+        (
+            "free-fn for-loop target rebinding",
+            "def fmt(xs) -> str:\n    total = 1.5\n    for total in xs:\n        pass\n    return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn for-loop body rebinding",
+            "def fmt(xs) -> str:\n    total = 1.5\n    for _ in xs:\n        total = \"abc\"\n    return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn try-body rebinding",
+            "def fmt() -> str:\n    total = 1.5\n    try:\n        total = \"abc\"\n    except Exception:\n        pass\n    return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn tuple unpack rebinding",
+            "def fmt(pair) -> str:\n    total = 1.5\n    total, other = pair\n    return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn shadowed module constant invalidated by branch",
+            "RATE = 1.5\ndef fmt(flag: bool) -> str:\n    RATE = 2.0\n    if flag:\n        RATE = \"abc\"\n    return f\"{RATE:.2f}\"\n",
+        ),
+        (
+            "free-fn with-target rebinding inside body",
+            "def fmt(ctx) -> str:\n    total = 1.5\n    with ctx as total:\n        return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn except-handler target rebinding",
+            "def fmt() -> str:\n    total = 1.5\n    try:\n        pass\n    except Exception as total:\n        return f\"{total:.2f}\"\n    return \"\"\n",
+        ),
+        (
+            "free-fn self-referential rebinding to str then float spec",
+            "def fmt() -> str:\n    total = 1.5\n    total = f\"{total:.2f}\"\n    return f\"{total:.2f}\"\n",
+        ),
+    ] {
+        match try_transpile(py) {
+            Ok(code) => panic!("{label} must be refused, got:\n{code}"),
+            Err(e) => assert!(
+                e.contains("Unsupported f-string"),
+                "{label}: refused for an unrelated reason: {e}"
+            ),
+        }
+    }
+
+    // Positive controls: branch-local rebinding does NOT leak from `then` into `else`,
+    // and untouched float locals/constants remain accepted.
+    let positive = r#"
+RATE = 1.5
+
+def fmt_else_isolated(flag: bool) -> str:
+    total = 1.5
+    if flag:
+        total = "abc"
+        return total
+    else:
+        return f"{total:.2f}|{RATE:.1f}"
+
+def fmt_self_rebind() -> str:
+    total = 1.5
+    total = f"{total:.2f}"
+    return total
+"#;
+    let rust = transpile(positive);
+    assert!(rust.contains("{:.2}"), "else branch must preserve pre-if float type: {rust}");
+    assert!(rust.contains("{:.1}"), "unshadowed module constant must remain usable: {rust}");
+}
+
+#[test]
 fn test_gh286_differential_against_python3() {
     let py_funcs = r#"
 def fmt_all(rate: float, n: int, s: str) -> str:

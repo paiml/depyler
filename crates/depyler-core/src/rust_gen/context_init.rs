@@ -335,6 +335,7 @@ pub(super) fn build_codegen_context<'a>(
         returns_impl_iterator: false,
         // DEPYLER-1133: Pre-seed var_types with Oracle-learned types
         var_types: initial_var_types,
+        fstring_local_types: Vec::new(),
         class_names: analysis.class_names,
         mutating_methods: analysis.mutating_methods,
         property_methods: analysis.property_methods,

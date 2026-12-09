@@ -64,53 +64,30 @@ fn preload_hir_type_annotations(body: &[HirStmt], ctx: &mut CodeGenContext) {
 
 fn preload_stmt_type_annotations(stmt: &HirStmt, ctx: &mut CodeGenContext) {
     match stmt {
-        HirStmt::Assign { target, type_annotation: Some(ty), .. } => {
-            if let AssignTarget::Symbol(name) = target {
-                if !matches!(ty, Type::Unknown) {
-                    ctx.var_types.insert(name.clone(), ty.clone());
-                }
-            }
+        HirStmt::Assign {
+            target: AssignTarget::Symbol(name), type_annotation: Some(ty), ..
+        } if !matches!(ty, Type::Unknown) => {
+            ctx.var_types.insert(name.clone(), ty.clone());
         }
         HirStmt::If { then_body, else_body, .. } => {
-            for s in then_body {
-                preload_stmt_type_annotations(s, ctx);
-            }
+            preload_hir_type_annotations(then_body, ctx);
             if let Some(else_stmts) = else_body {
-                for s in else_stmts {
-                    preload_stmt_type_annotations(s, ctx);
-                }
+                preload_hir_type_annotations(else_stmts, ctx);
             }
         }
-        HirStmt::For { body, .. } | HirStmt::While { body, .. } => {
-            for s in body {
-                preload_stmt_type_annotations(s, ctx);
-            }
+        HirStmt::For { body, .. } | HirStmt::While { body, .. } | HirStmt::With { body, .. } => {
+            preload_hir_type_annotations(body, ctx);
         }
         HirStmt::Try { body, handlers, finalbody, .. } => {
-            for s in body {
-                preload_stmt_type_annotations(s, ctx);
-            }
+            preload_hir_type_annotations(body, ctx);
             for handler in handlers {
-                for s in &handler.body {
-                    preload_stmt_type_annotations(s, ctx);
-                }
+                preload_hir_type_annotations(&handler.body, ctx);
             }
             if let Some(finally) = finalbody {
-                for s in finally {
-                    preload_stmt_type_annotations(s, ctx);
-                }
+                preload_hir_type_annotations(finally, ctx);
             }
         }
-        HirStmt::With { body, .. } => {
-            for s in body {
-                preload_stmt_type_annotations(s, ctx);
-            }
-        }
-        HirStmt::Block(stmts) => {
-            for s in stmts {
-                preload_stmt_type_annotations(s, ctx);
-            }
-        }
+        HirStmt::Block(stmts) => preload_hir_type_annotations(stmts, ctx),
         _ => {}
     }
 }
@@ -202,6 +179,70 @@ fn map_python_error_to_rust(error_type_str: &str) -> String {
     }
 }
 
+fn seed_non_unknown_param_types(params: &[HirParam], ctx: &mut CodeGenContext) {
+    for param in params {
+        if !matches!(param.ty, Type::Unknown) {
+            ctx.var_types.insert(param.name.clone(), param.ty.clone());
+        }
+    }
+}
+
+fn precompute_argparser_option_fields(ctx: &mut CodeGenContext) {
+    if !ctx.argparser_tracker.has_parsers() {
+        return;
+    }
+    if let Some(parser_info) = ctx.argparser_tracker.get_first_parser() {
+        for arg in &parser_info.arguments {
+            if arg.rust_type().starts_with("Option<") {
+                ctx.precomputed_option_fields.insert(arg.rust_field_name().to_string());
+            }
+        }
+    }
+}
+
+struct FnEmitParts<'a> {
+    name: &'a syn::Ident,
+    generic_params: &'a proc_macro2::TokenStream,
+    where_clause: &'a proc_macro2::TokenStream,
+    params: &'a [proc_macro2::TokenStream],
+    return_type: &'a proc_macro2::TokenStream,
+    attrs: &'a [proc_macro2::TokenStream],
+    body_stmts: &'a [proc_macro2::TokenStream],
+}
+
+fn emit_non_generator_function(
+    func: &HirFunction,
+    parts: &FnEmitParts<'_>,
+    ctx: &mut CodeGenContext,
+) -> proc_macro2::TokenStream {
+    let FnEmitParts { name, generic_params, where_clause, params, return_type, attrs, body_stmts } =
+        parts;
+    if !func.properties.is_async || ctx.type_mapper.nasa_mode {
+        return quote! {
+            #(#attrs)*
+            pub fn #name #generic_params(#(#params),*) #return_type #where_clause {
+                #(#body_stmts)*
+            }
+        };
+    }
+    if func.name == "main" {
+        ctx.needs_tokio = true;
+        return quote! {
+            #(#attrs)*
+            #[tokio::main]
+            pub async fn #name #generic_params(#(#params),*) #return_type #where_clause {
+                #(#body_stmts)*
+            }
+        };
+    }
+    quote! {
+        #(#attrs)*
+        pub async fn #name #generic_params(#(#params),*) #return_type #where_clause {
+            #(#body_stmts)*
+        }
+    }
+}
+
 impl RustCodeGen for HirFunction {
     fn to_rust_tokens(&self, ctx: &mut CodeGenContext) -> Result<proc_macro2::TokenStream> {
         ctx.var_types.clear();
@@ -249,13 +290,7 @@ impl RustCodeGen for HirFunction {
 
         crate::rust_gen::analyze_mutable_vars(&self.body, ctx, &self.params);
         let params = codegen_function_params(self, &lifetime_result, ctx)?;
-
-        // Track parameter metadata
-        for param in &self.params {
-            if !matches!(param.ty, Type::Unknown) {
-                ctx.var_types.insert(param.name.clone(), param.ty.clone());
-            }
-        }
+        seed_non_unknown_param_types(&self.params, ctx);
 
         // Return type generation
         let effective_ret = compute_effective_return_type(self, ctx);
@@ -264,15 +299,7 @@ impl RustCodeGen for HirFunction {
         let return_type = build_return_type_tokens(&effective_ret, can_fail, &error_type);
 
         // Argparser setup
-        if ctx.argparser_tracker.has_parsers() {
-            if let Some(parser_info) = ctx.argparser_tracker.get_first_parser() {
-                for arg in &parser_info.arguments {
-                    if arg.rust_type().starts_with("Option<") {
-                        ctx.precomputed_option_fields.insert(arg.rust_field_name().to_string());
-                    }
-                }
-            }
-        }
+        precompute_argparser_option_fields(ctx);
         crate::rust_gen::argparse_transform::preregister_subcommands_from_hir(
             self,
             &mut ctx.argparser_tracker,
@@ -281,31 +308,30 @@ impl RustCodeGen for HirFunction {
         // Generate body
         let was_main = ctx.is_main_function;
         ctx.is_main_function = self.name == "main";
-
-        for param in &self.params {
-            if !matches!(param.ty, Type::Unknown) {
-                ctx.var_types.insert(param.name.clone(), param.ty.clone());
-            }
-        }
+        seed_non_unknown_param_types(&self.params, ctx);
         preload_hir_type_annotations(&self.body, ctx);
-
         propagate_return_type_to_vars(&self.body, &mut ctx.var_types, &effective_ret);
 
-        let body_stmts = codegen_function_body(self, can_fail, error_type, ctx)?;
+        ctx.push_fstring_param_scope(&self.params);
+        let body_result = codegen_function_body(self, can_fail, error_type, ctx);
         ctx.is_main_function = was_main;
+        let body_stmts = match body_result {
+            Ok(stmts) => stmts,
+            Err(err) => {
+                ctx.pop_fstring_scope();
+                return Err(err);
+            }
+        };
 
-        // Generate function attributes
         let attrs = codegen_function_attrs(
             &self.docstring,
             &self.properties,
             &self.annotations.custom_attributes,
         );
-
-        // Dummy RustType for generator function (parameter is unused)
         let dummy_rust_ret = crate::type_mapper::RustType::Unit;
 
         let func_tokens = if self.properties.is_generator {
-            codegen_generator_function(
+            let res = codegen_generator_function(
                 self,
                 &name,
                 &generic_params,
@@ -314,40 +340,24 @@ impl RustCodeGen for HirFunction {
                 &attrs,
                 &dummy_rust_ret,
                 ctx,
-            )?
-        } else if self.properties.is_async {
-            let nasa_mode = ctx.type_mapper.nasa_mode;
-            if nasa_mode {
-                quote! {
-                    #(#attrs)*
-                    pub fn #name #generic_params(#(#params),*) #return_type #where_clause {
-                        #(#body_stmts)*
-                    }
-                }
-            } else if self.name == "main" {
-                ctx.needs_tokio = true;
-                quote! {
-                    #(#attrs)*
-                    #[tokio::main]
-                    pub async fn #name #generic_params(#(#params),*) #return_type #where_clause {
-                        #(#body_stmts)*
-                    }
-                }
-            } else {
-                quote! {
-                    #(#attrs)*
-                    pub async fn #name #generic_params(#(#params),*) #return_type #where_clause {
-                        #(#body_stmts)*
-                    }
-                }
-            }
+            );
+            ctx.pop_fstring_scope();
+            res?
         } else {
-            quote! {
-                #(#attrs)*
-                pub fn #name #generic_params(#(#params),*) #return_type #where_clause {
-                    #(#body_stmts)*
-                }
-            }
+            ctx.pop_fstring_scope();
+            emit_non_generator_function(
+                self,
+                &FnEmitParts {
+                    name: &name,
+                    generic_params: &generic_params,
+                    where_clause: &where_clause,
+                    params: &params,
+                    return_type: &return_type,
+                    attrs: &attrs,
+                    body_stmts: &body_stmts,
+                },
+                ctx,
+            )
         };
 
         Ok(func_tokens)

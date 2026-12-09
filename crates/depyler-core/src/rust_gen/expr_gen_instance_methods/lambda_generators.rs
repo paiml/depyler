@@ -315,12 +315,11 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
 
         if let Some(spec) = format_spec {
             let declared = |e: &HirExpr| match e {
-                HirExpr::Var(name) => self
-                    .ctx
-                    .var_types
-                    .get(name)
-                    .or_else(|| self.ctx.module_constant_types.get(name))
-                    .cloned(),
+                HirExpr::Var(name) => self.ctx.lookup_fstring_var_type(name).or_else(|| {
+                    (!self.ctx.is_declared(name))
+                        .then(|| self.ctx.module_constant_types.get(name).cloned())
+                        .flatten()
+                }),
                 HirExpr::Call { func, .. } => self.ctx.function_return_types.get(func).cloned(),
                 HirExpr::Attribute { value, attr } => match value.as_ref() {
                     HirExpr::Var(obj) if obj == "self" => {

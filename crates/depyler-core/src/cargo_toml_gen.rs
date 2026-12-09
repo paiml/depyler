@@ -40,140 +40,52 @@ impl Dependency {
 
 /// Extract dependencies from CodeGenContext needs_* flags
 pub fn extract_dependencies(ctx: &CodeGenContext) -> Vec<Dependency> {
-    let mut deps = Vec::new();
+    // Standard library collections (HashMap, HashSet, VecDeque) need no external deps.
+    let specs: &[(bool, &str, &str, &[&str])] = &[
+        (ctx.needs_serde_json, "serde_json", "1.0", &[]),
+        (ctx.needs_serde_json, "serde", "1.0", &["derive"]),
+        (ctx.needs_regex, "regex", "1.0", &[]),
+        (ctx.needs_chrono, "chrono", "0.4", &[]),
+        (ctx.needs_tempfile, "tempfile", "3.0", &[]),
+        (ctx.needs_itertools, "itertools", "0.12", &[]),
+        (ctx.needs_csv, "csv", "1.0", &[]),
+        (ctx.needs_rust_decimal, "rust_decimal", "1.0", &[]),
+        (ctx.needs_num_rational, "num-rational", "0.4", &[]),
+        (ctx.needs_base64, "base64", "0.21", &[]),
+        (ctx.needs_md5, "md-5", "0.10", &[]),
+        (ctx.needs_sha2, "sha2", "0.10", &[]),
+        (ctx.needs_sha1, "sha1", "0.10", &[]),
+        (ctx.needs_digest, "digest", "0.10", &[]),
+        (ctx.needs_sha3, "sha3", "0.10", &[]),
+        (ctx.needs_blake2, "blake2", "0.10", &[]),
+        (ctx.needs_trueno, "trueno", "0.7", &[]),
+        (ctx.needs_tokio, "tokio", "1", &["full"]),
+        (ctx.needs_hex, "hex", "0.4", &[]),
+        (ctx.needs_uuid, "uuid", "1.0", &[]),
+        (ctx.needs_hmac, "hmac", "0.12", &[]),
+        (ctx.needs_crc32, "crc32fast", "1.3", &[]),
+        (ctx.needs_url_encoding, "percent-encoding", "2.3", &[]),
+        (ctx.needs_rand, "rand", "0.8", &[]),
+        (ctx.needs_rand_distr, "rand_distr", "0.4", &[]),
+        (ctx.needs_glob, "glob", "0.3", &[]),
+        (ctx.needs_statrs, "statrs", "0.16", &[]),
+        (ctx.needs_url, "url", "2.5", &[]),
+        (ctx.needs_clap, "clap", "4.5", &["derive"]),
+        (ctx.needs_once_cell, "once_cell", "1.20", &[]),
+    ];
 
-    // Standard library collections (no external deps needed)
-    // HashMap, HashSet, VecDeque are in std::collections
-
-    // External crate mappings
-    if ctx.needs_serde_json {
-        deps.push(Dependency::new("serde_json", "1.0"));
-        deps.push(Dependency::new("serde", "1.0").with_features(vec!["derive".to_string()]));
-    }
-
-    if ctx.needs_regex {
-        deps.push(Dependency::new("regex", "1.0"));
-    }
-
-    if ctx.needs_chrono {
-        deps.push(Dependency::new("chrono", "0.4"));
-    }
-
-    if ctx.needs_tempfile {
-        deps.push(Dependency::new("tempfile", "3.0"));
-    }
-
-    if ctx.needs_itertools {
-        deps.push(Dependency::new("itertools", "0.12"));
-    }
-
-    if ctx.needs_csv {
-        deps.push(Dependency::new("csv", "1.0"));
-    }
-
-    if ctx.needs_rust_decimal {
-        deps.push(Dependency::new("rust_decimal", "1.0"));
-    }
-
-    if ctx.needs_num_rational {
-        deps.push(Dependency::new("num-rational", "0.4"));
-    }
-
-    if ctx.needs_base64 {
-        deps.push(Dependency::new("base64", "0.21"));
-    }
-
-    if ctx.needs_md5 {
-        deps.push(Dependency::new("md-5", "0.10"));
-    }
-
-    if ctx.needs_sha2 {
-        deps.push(Dependency::new("sha2", "0.10"));
-    }
-
-    // DEPYLER-1001: sha1 crate for hashlib.sha1()
-    if ctx.needs_sha1 {
-        deps.push(Dependency::new("sha1", "0.10"));
-    }
-
-    // DEPYLER-0558: digest crate for DynDigest trait (type-erased hashers)
-    if ctx.needs_digest {
-        deps.push(Dependency::new("digest", "0.10"));
-    }
-
-    if ctx.needs_sha3 {
-        deps.push(Dependency::new("sha3", "0.10"));
-    }
-
-    if ctx.needs_blake2 {
-        deps.push(Dependency::new("blake2", "0.10"));
-    }
-
-    // Phase 3: NumPy→Trueno codegen
-    if ctx.needs_trueno {
-        deps.push(Dependency::new("trueno", "0.7"));
-    }
-
-    // DEPYLER-0747: asyncio→tokio async runtime mapping
-    if ctx.needs_tokio {
-        deps.push(Dependency::new("tokio", "1").with_features(vec!["full".to_string()]));
-    }
-
-    if ctx.needs_hex {
-        deps.push(Dependency::new("hex", "0.4"));
-    }
-
-    if ctx.needs_uuid {
-        deps.push(Dependency::new("uuid", "1.0"));
-    }
-
-    if ctx.needs_hmac {
-        deps.push(Dependency::new("hmac", "0.12"));
-    }
-
-    if ctx.needs_crc32 {
-        deps.push(Dependency::new("crc32fast", "1.3"));
-    }
-
-    if ctx.needs_url_encoding {
-        deps.push(Dependency::new("percent-encoding", "2.3"));
-    }
-
-    if ctx.needs_rand {
-        deps.push(Dependency::new("rand", "0.8"));
-    }
-
-    // GH-207: rand_distr for statistical distributions (gauss, triangular, etc.)
-    if ctx.needs_rand_distr {
-        deps.push(Dependency::new("rand_distr", "0.4"));
-    }
-
-    // DEPYLER-0829: glob crate for Path.glob() and Path.rglob()
-    if ctx.needs_glob {
-        deps.push(Dependency::new("glob", "0.3"));
-    }
-
-    // DEPYLER-1001: statrs crate for Python statistics module
-    if ctx.needs_statrs {
-        deps.push(Dependency::new("statrs", "0.16"));
-    }
-
-    // DEPYLER-1001: url crate for Python urllib.parse module
-    if ctx.needs_url {
-        deps.push(Dependency::new("url", "2.5"));
-    }
-
-    // DEPYLER-0384: Check if ArgumentParser was used (needs clap)
-    if ctx.needs_clap {
-        deps.push(Dependency::new("clap", "4.5").with_features(vec!["derive".to_string()]));
-    }
-
-    // DEPYLER-REARCH-001: Check if once_cell is needed (for lazy static initialization)
-    if ctx.needs_once_cell {
-        deps.push(Dependency::new("once_cell", "1.20"));
-    }
-
-    deps
+    specs
+        .iter()
+        .filter(|(enabled, _, _, _)| *enabled)
+        .map(|(_, name, version, features)| {
+            let dep = Dependency::new(*name, *version);
+            if features.is_empty() {
+                dep
+            } else {
+                dep.with_features(features.iter().map(|f| (*f).to_string()).collect())
+            }
+        })
+        .collect()
 }
 
 /// Generate complete Cargo.toml content
@@ -454,6 +366,7 @@ mod tests {
             generator_state_vars: std::collections::HashSet::new(),
             generator_iterator_state_vars: std::collections::HashSet::new(),
             var_types: std::collections::HashMap::new(),
+            fstring_local_types: Vec::new(),
             class_names: std::collections::HashSet::new(),
             mutating_methods: std::collections::HashMap::new(),
             property_methods: std::collections::HashSet::new(), // DEPYLER-0737: Track @property methods
@@ -624,6 +537,7 @@ mod tests {
             generator_state_vars: HashSet::new(),
             generator_iterator_state_vars: HashSet::new(),
             var_types: std::collections::HashMap::new(),
+            fstring_local_types: Vec::new(),
             class_names: HashSet::new(),
             mutating_methods: std::collections::HashMap::new(),
             property_methods: HashSet::new(), // DEPYLER-0737: Track @property methods
@@ -791,6 +705,7 @@ mod tests {
             generator_state_vars: HashSet::new(),
             generator_iterator_state_vars: HashSet::new(),
             var_types: std::collections::HashMap::new(),
+            fstring_local_types: Vec::new(),
             class_names: HashSet::new(),
             mutating_methods: std::collections::HashMap::new(),
             property_methods: HashSet::new(), // DEPYLER-0737: Track @property methods
@@ -1207,6 +1122,7 @@ mod tests {
             generator_state_vars: HashSet::new(),
             generator_iterator_state_vars: HashSet::new(),
             var_types: std::collections::HashMap::new(),
+            fstring_local_types: Vec::new(),
             class_names: HashSet::new(),
             mutating_methods: std::collections::HashMap::new(),
             property_methods: HashSet::new(), // DEPYLER-0737: Track @property methods

@@ -4,6 +4,10 @@
 
 use crate::direct_rules::make_ident;
 use crate::hir::*;
+use crate::rust_gen::fstring_spec::{
+    invalidate_bound_names_in_stmt, invalidate_bound_names_in_stmts, invalidate_target_names,
+    record_local_type,
+};
 use crate::type_mapper::TypeMapper;
 use anyhow::{bail, Result};
 use syn::parse_quote;
@@ -76,107 +80,14 @@ fn record_method_local_type(
     local_types: &mut std::collections::HashMap<String, Type>,
     class_field_types: &std::collections::HashMap<String, Type>,
 ) {
-    let HirStmt::Assign { target: AssignTarget::Symbol(name), type_annotation, value } = stmt
-    else {
-        invalidate_bound_names_in_stmt(stmt, local_types);
-        return;
-    };
-    let declared = |e: &HirExpr| match e {
-        HirExpr::Var(v) => local_types.get(v).cloned(),
+    let field_lookup = |e: &HirExpr| match e {
         HirExpr::Attribute { value, attr } => match value.as_ref() {
             HirExpr::Var(obj) if obj == "self" => class_field_types.get(attr).cloned(),
             _ => None,
         },
         _ => None,
     };
-    let inferred = type_annotation
-        .as_ref()
-        .filter(|t| !matches!(t, Type::Unknown))
-        .cloned()
-        .or_else(|| crate::rust_gen::fstring_spec::proven_type(value, &declared));
-    if let Some(ty) = inferred {
-        local_types.insert(name.clone(), ty);
-    } else {
-        local_types.remove(name);
-    }
-}
-
-fn invalidate_target_names(
-    target: &AssignTarget,
-    local_types: &mut std::collections::HashMap<String, Type>,
-) {
-    match target {
-        AssignTarget::Symbol(name) => {
-            local_types.remove(name);
-        }
-        AssignTarget::Tuple(items) => {
-            for item in items {
-                invalidate_target_names(item, local_types);
-            }
-        }
-        AssignTarget::Index { .. } | AssignTarget::Attribute { .. } => {}
-    }
-}
-
-fn invalidate_bound_names_in_stmts(
-    stmts: &[HirStmt],
-    local_types: &mut std::collections::HashMap<String, Type>,
-) {
-    for stmt in stmts {
-        invalidate_bound_names_in_stmt(stmt, local_types);
-    }
-}
-
-fn invalidate_bound_names_in_stmt(
-    stmt: &HirStmt,
-    local_types: &mut std::collections::HashMap<String, Type>,
-) {
-    match stmt {
-        HirStmt::Assign { target, .. } => invalidate_target_names(target, local_types),
-        HirStmt::If { then_body, else_body, .. } => {
-            invalidate_bound_names_in_stmts(then_body, local_types);
-            if let Some(else_stmts) = else_body {
-                invalidate_bound_names_in_stmts(else_stmts, local_types);
-            }
-        }
-        HirStmt::While { body, .. } => invalidate_bound_names_in_stmts(body, local_types),
-        HirStmt::For { target, body, .. } => {
-            invalidate_target_names(target, local_types);
-            invalidate_bound_names_in_stmts(body, local_types);
-        }
-        HirStmt::With { target, body, .. } => {
-            if let Some(name) = target {
-                local_types.remove(name);
-            }
-            invalidate_bound_names_in_stmts(body, local_types);
-        }
-        HirStmt::Try { body, handlers, orelse, finalbody } => {
-            invalidate_bound_names_in_stmts(body, local_types);
-            for handler in handlers {
-                if let Some(name) = &handler.name {
-                    local_types.remove(name);
-                }
-                invalidate_bound_names_in_stmts(&handler.body, local_types);
-            }
-            if let Some(stmts) = orelse {
-                invalidate_bound_names_in_stmts(stmts, local_types);
-            }
-            if let Some(stmts) = finalbody {
-                invalidate_bound_names_in_stmts(stmts, local_types);
-            }
-        }
-        HirStmt::Block(stmts) => invalidate_bound_names_in_stmts(stmts, local_types),
-        HirStmt::FunctionDef { name, .. } => {
-            local_types.remove(name);
-        }
-        HirStmt::Return(_)
-        | HirStmt::Expr(_)
-        | HirStmt::Raise { .. }
-        | HirStmt::Break { .. }
-        | HirStmt::Continue { .. }
-        | HirStmt::Assert { .. }
-        | HirStmt::Pass => {}
-    }
+    record_local_type(stmt, local_types, &field_lookup);
 }
 
 /// DEPYLER-0720: Convert a single statement with class field type awareness

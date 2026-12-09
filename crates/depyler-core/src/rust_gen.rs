@@ -862,6 +862,7 @@ mod tests {
             generator_iterator_state_vars: HashSet::new(),
             returns_impl_iterator: false, // DEPYLER-1076
             var_types: std::collections::HashMap::new(),
+            fstring_local_types: Vec::new(),
             class_names: HashSet::new(),
             mutating_methods: std::collections::HashMap::new(),
             property_methods: HashSet::new(), // DEPYLER-0737: Track @property methods
