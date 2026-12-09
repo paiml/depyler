@@ -423,6 +423,46 @@ fn test_gh286_free_function_rebinding_invalidates_local_type() {
             "def fmt(ctx) -> str:\n    total = 1.5\n    with ctx:\n        total = \"abc\"\n    return f\"{total:.2f}\"\n",
         ),
         (
+            "free-fn except-handler body rebinding",
+            "def fmt() -> str:\n    total = 1.5\n    try:\n        pass\n    except Exception:\n        total = \"abc\"\n    return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn finally reading var rebound in try body",
+            "def fmt() -> str:\n    total = 1.5\n    out = \"\"\n    try:\n        total = \"abc\"\n    finally:\n        out = f\"{total:.2f}\"\n    return out\n",
+        ),
+        (
+            "free-fn try-else orelse rebinding",
+            "def fmt() -> str:\n    total = 1.5\n    try:\n        pass\n    except Exception:\n        pass\n    else:\n        total = \"abc\"\n    return f\"{total:.2f}\"\n",
+        ),
+        (
+            "free-fn branch-only shadowing of module constant",
+            "RATE = 1.5\ndef fmt(flag: bool) -> str:\n    if flag:\n        RATE = \"abc\"\n    return f\"{RATE:.2f}\"\n",
+        ),
+        (
+            "free-fn lambda parameter shadowing module constant",
+            "RATE = 1.5\ndef fmt():\n    return lambda RATE: f\"{RATE:.2f}\"\n",
+        ),
+        (
+            "free-fn list comprehension target shadowing module constant",
+            "RATE = 1.5\ndef fmt(xs):\n    return [f\"{RATE:.2f}\" for RATE in xs]\n",
+        ),
+        (
+            "free-fn set comprehension target shadowing module constant",
+            "RATE = 1.5\ndef fmt(xs):\n    return {f\"{RATE:.2f}\" for RATE in xs}\n",
+        ),
+        (
+            "free-fn dict comprehension target shadowing module constant",
+            "RATE = 1.5\ndef fmt(xs):\n    return {RATE: f\"{RATE:.2f}\" for RATE in xs}\n",
+        ),
+        (
+            "free-fn generator expression target shadowing module constant",
+            "RATE = 1.5\ndef fmt(xs):\n    return list(f\"{RATE:.2f}\" for RATE in xs)\n",
+        ),
+        (
+            "free-fn conservative same-type loop accumulation pinned fail-closed",
+            "def fmt(xs: list[float]) -> str:\n    total = 0.0\n    for x in xs:\n        total = total + x\n    return f\"{total:.2f}\"\n",
+        ),
+        (
             "free-fn chained assignment block rebinding to str",
             "def fmt() -> str:\n    a = b = 1.5\n    a = b = \"abc\"\n    return f\"{a:.2f}\"\n",
         ),
@@ -444,7 +484,7 @@ fn test_gh286_free_function_rebinding_invalidates_local_type() {
 RATE = 1.5
 
 def fmt_else_isolated(flag: bool) -> str:
-    total = 1.5
+    total = RATE
     if flag:
         total = "abc"
         return total
@@ -461,6 +501,23 @@ def fmt_else_isolated(flag: bool) -> str:
         "unshadowed module constant must remain usable: {else_isolated}"
     );
 
+    let method_copies = transpile(
+        r#"
+class LocalFromParamAndField:
+    def __init__(self, rate: float):
+        self.rate = rate
+
+    def render(self, x: float) -> str:
+        copy_x = x
+        copy_r = self.rate
+        return f"{copy_x:.2f}|{copy_r:.3f}"
+"#,
+    );
+    assert!(
+        method_copies.contains("{:.2}") && method_copies.contains("{:.3}"),
+        "method local copies from param and self.field must preserve types: {method_copies}"
+    );
+
     // 2. Self-referential assignment evaluates RHS under pre-assignment float type.
     let self_rebind = transpile(
         r#"
@@ -475,7 +532,33 @@ def fmt_self_rebind() -> str:
         "RHS of self-rebind must see pre-assignment float type: {self_rebind}"
     );
 
-    // 3. Nested def with its own typed param, `with` without target preserving outer locals,
+    // 3. Variables first bound and formatted entirely inside the same `if`, `for`, or `while`
+    //    body continue to work (pre-invalidation does not break body-local fresh bindings).
+    let loop_and_branch_locals = transpile(
+        r#"
+def fmt_body_locals(flag: bool, xs: list[int]) -> str:
+    out = ""
+    if flag:
+        b = 2.5
+        out = f"{b:.2f}"
+    for _ in xs:
+        t = 1.5
+        out = f"{t:.3f}"
+    while flag:
+        w = 3.5
+        out = f"{w:.4f}"
+        break
+    return out
+"#,
+    );
+    assert!(
+        loop_and_branch_locals.contains("{:.2}")
+            && loop_and_branch_locals.contains("{:.3}")
+            && loop_and_branch_locals.contains("{:.4}"),
+        "body-local fresh bindings in if/for/while must remain accepted: {loop_and_branch_locals}"
+    );
+
+    // 4. Nested def with its own typed param, `with` without target preserving outer locals,
     //    chained assignment (`HirStmt::Block`), and async helper/main functions.
     let nested_and_with = transpile(
         r#"

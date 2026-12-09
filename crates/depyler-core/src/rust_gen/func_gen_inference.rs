@@ -319,7 +319,7 @@ impl RustCodeGen for HirFunction {
         let body_stmts = match body_result {
             Ok(stmts) => stmts,
             Err(err) => {
-                ctx.pop_fstring_scope();
+                ctx.fstring_local_types.clear();
                 return Err(err);
             }
         };
@@ -342,7 +342,7 @@ impl RustCodeGen for HirFunction {
                 &dummy_rust_ret,
                 ctx,
             );
-            ctx.pop_fstring_scope();
+            ctx.fstring_local_types.clear();
             res?
         } else {
             ctx.pop_fstring_scope();

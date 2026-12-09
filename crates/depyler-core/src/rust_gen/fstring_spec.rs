@@ -62,12 +62,77 @@ pub(crate) fn proven_type(value: &HirExpr, declared: DeclaredType<'_>) -> Option
     }
 }
 
+/// Result of querying a local-type table for a variable name.
+pub(crate) enum LocalLookup {
+    /// Variable has a provable `str`/`int`/`float` type in the local frame.
+    Proven(Type),
+    /// Variable was bound/invalidated locally and must NOT fall back to module constants.
+    Shadowed,
+    /// Variable is not bound in the local frame (caller may fall back to module constants).
+    Unbound,
+}
+
+/// Abstract local-type table shared between direct-rules (`HashMap<String, Type>`)
+/// and free-function codegen (`HashMap<String, Option<Type>>`, where `None` is a
+/// tombstone preventing invalidated/shadowed locals from falling through to
+/// `module_constant_types`).
+pub(crate) trait FstringTypeMap {
+    fn lookup_local(&self, name: &str) -> LocalLookup;
+    fn set_proven(&mut self, name: String, ty: Type);
+    fn invalidate_name(&mut self, name: &str);
+}
+
+impl FstringTypeMap for HashMap<String, Type> {
+    fn lookup_local(&self, name: &str) -> LocalLookup {
+        match self.get(name) {
+            Some(ty) => LocalLookup::Proven(ty.clone()),
+            None => LocalLookup::Unbound,
+        }
+    }
+
+    fn set_proven(&mut self, name: String, ty: Type) {
+        self.insert(name, ty);
+    }
+
+    fn invalidate_name(&mut self, name: &str) {
+        self.remove(name);
+    }
+}
+
+impl FstringTypeMap for HashMap<String, Option<Type>> {
+    fn lookup_local(&self, name: &str) -> LocalLookup {
+        match self.get(name) {
+            Some(Some(ty)) => LocalLookup::Proven(ty.clone()),
+            Some(None) => LocalLookup::Shadowed,
+            None => LocalLookup::Unbound,
+        }
+    }
+
+    fn set_proven(&mut self, name: String, ty: Type) {
+        self.insert(name, Some(ty));
+    }
+
+    fn invalidate_name(&mut self, name: &str) {
+        self.insert(name.to_string(), None);
+    }
+}
+
+/// Extract identifier names from a comprehension target string (handles both
+/// simple targets like `"x"` and tuple targets like `"(k, v)"`).
+pub(crate) fn extract_target_ident_names(target: &str) -> Vec<String> {
+    target
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty() && *s != "_")
+        .map(str::to_string)
+        .collect()
+}
+
 /// Update `local_types` after executing `stmt`: records proven `str`/`int`/`float`
-/// assignments (or removes overwritten/unproven targets) and invalidates any
+/// assignments (or invalidates overwritten/unproven targets) and invalidates any
 /// names bound inside control-flow statements.
-pub(crate) fn record_local_type(
+pub(crate) fn record_local_type<M: FstringTypeMap>(
     stmt: &HirStmt,
-    local_types: &mut HashMap<String, Type>,
+    local_types: &mut M,
     fallback_lookup: DeclaredType<'_>,
 ) {
     let HirStmt::Assign { target: AssignTarget::Symbol(name), type_annotation, value } = stmt
@@ -76,7 +141,11 @@ pub(crate) fn record_local_type(
         return;
     };
     let declared = |e: &HirExpr| match e {
-        HirExpr::Var(v) => local_types.get(v).cloned().or_else(|| fallback_lookup(e)),
+        HirExpr::Var(v) => match local_types.lookup_local(v) {
+            LocalLookup::Proven(ty) => Some(ty),
+            LocalLookup::Shadowed => None,
+            LocalLookup::Unbound => fallback_lookup(e),
+        },
         _ => fallback_lookup(e),
     };
     let inferred = type_annotation
@@ -85,20 +154,20 @@ pub(crate) fn record_local_type(
         .cloned()
         .or_else(|| proven_type(value, &declared));
     if let Some(ty) = inferred {
-        local_types.insert(name.clone(), ty);
+        local_types.set_proven(name.clone(), ty);
     } else {
-        local_types.remove(name);
+        local_types.invalidate_name(name);
     }
 }
 
-/// Remove all variable names bound by `target` from `local_types`.
-pub(crate) fn invalidate_target_names(
+/// Invalidate all variable names bound by `target` in `local_types`.
+pub(crate) fn invalidate_target_names<M: FstringTypeMap>(
     target: &AssignTarget,
-    local_types: &mut HashMap<String, Type>,
+    local_types: &mut M,
 ) {
     match target {
         AssignTarget::Symbol(name) => {
-            local_types.remove(name);
+            local_types.invalidate_name(name);
         }
         AssignTarget::Tuple(items) => {
             for item in items {
@@ -109,24 +178,24 @@ pub(crate) fn invalidate_target_names(
     }
 }
 
-/// Remove all variable names bound anywhere inside `stmts` from `local_types`.
-pub(crate) fn invalidate_bound_names_in_stmts(
+/// Invalidate all variable names bound anywhere inside `stmts` in `local_types`.
+pub(crate) fn invalidate_bound_names_in_stmts<M: FstringTypeMap>(
     stmts: &[HirStmt],
-    local_types: &mut HashMap<String, Type>,
+    local_types: &mut M,
 ) {
     for stmt in stmts {
         invalidate_bound_names_in_stmt(stmt, local_types);
     }
 }
 
-/// Remove all variable names bound by `stmt` (recursively across branches,
-/// loops, handlers, context managers, and nested defs) from `local_types`.
+/// Invalidate all variable names bound by `stmt` (recursively across branches,
+/// loops, handlers, context managers, and nested defs) in `local_types`.
 ///
 /// Uses exhaustive field patterns on `While` and `For` so adding an `orelse`
 /// clause to `HirStmt` in the future is a compile error rather than a silent skip.
-pub(crate) fn invalidate_bound_names_in_stmt(
+pub(crate) fn invalidate_bound_names_in_stmt<M: FstringTypeMap>(
     stmt: &HirStmt,
-    local_types: &mut HashMap<String, Type>,
+    local_types: &mut M,
 ) {
     match stmt {
         HirStmt::Assign { target, value: _, type_annotation: _ } => {
@@ -147,7 +216,7 @@ pub(crate) fn invalidate_bound_names_in_stmt(
         }
         HirStmt::With { context: _, target, body, is_async: _ } => {
             if let Some(name) = target {
-                local_types.remove(name);
+                local_types.invalidate_name(name);
             }
             invalidate_bound_names_in_stmts(body, local_types);
         }
@@ -155,7 +224,7 @@ pub(crate) fn invalidate_bound_names_in_stmt(
             invalidate_bound_names_in_stmts(body, local_types);
             for handler in handlers {
                 if let Some(name) = &handler.name {
-                    local_types.remove(name);
+                    local_types.invalidate_name(name);
                 }
                 invalidate_bound_names_in_stmts(&handler.body, local_types);
             }
@@ -168,7 +237,7 @@ pub(crate) fn invalidate_bound_names_in_stmt(
         }
         HirStmt::Block(stmts) => invalidate_bound_names_in_stmts(stmts, local_types),
         HirStmt::FunctionDef { name, params: _, ret_type: _, body: _, docstring: _ } => {
-            local_types.remove(name);
+            local_types.invalidate_name(name);
         }
         HirStmt::Return(_)
         | HirStmt::Expr(_)

@@ -66,7 +66,7 @@ impl RustCodeGen for HirStmt {
 }
 
 fn pre_invalidate_fstring_types(stmt: &HirStmt, ctx: &mut CodeGenContext) {
-    let Some(frame) = ctx.fstring_local_types.last_mut() else {
+    let Some(frame) = ctx.active_fstring_frame_mut() else {
         return;
     };
     match stmt {
@@ -76,30 +76,24 @@ fn pre_invalidate_fstring_types(stmt: &HirStmt, ctx: &mut CodeGenContext) {
             invalidate_bound_names_in_stmts(body, frame);
         }
         HirStmt::With { context: _, target: Some(name), body: _, is_async: _ } => {
-            frame.remove(name);
+            frame.insert(name.clone(), None);
         }
         _ => {}
     }
 }
 
 fn post_update_fstring_types(stmt: &HirStmt, ctx: &mut CodeGenContext) {
-    let Some(mut frame) = ctx.fstring_local_types.pop() else {
+    let Some(mut frame) = ctx.fstring_local_types.pop().flatten() else {
         return;
     };
     let declared_ctx = &*ctx;
     let fallback = |e: &HirExpr| match e {
-        HirExpr::Var(name) => (!declared_ctx.is_declared(name))
-            .then(|| declared_ctx.module_constant_types.get(name).cloned())
-            .flatten(),
+        HirExpr::Var(name) => declared_ctx.module_constant_types.get(name).cloned(),
         HirExpr::Call { func, .. } => declared_ctx.function_return_types.get(func).cloned(),
-        HirExpr::Attribute { value, attr } => match value.as_ref() {
-            HirExpr::Var(obj) if obj == "self" => declared_ctx.class_field_types.get(attr).cloned(),
-            _ => None,
-        },
         _ => None,
     };
     record_local_type(stmt, &mut frame, &fallback);
-    ctx.fstring_local_types.push(frame);
+    ctx.fstring_local_types.push(Some(frame));
 }
 
 /// Check if an if-condition tests a subcommand variable.
@@ -139,7 +133,7 @@ pub(crate) fn codegen_try_stmt(
     let body_stmts = body.iter().map(|s| s.to_rust_tokens(ctx)).collect::<Result<Vec<_>>>();
     ctx.pop_fstring_scope();
     let body_stmts: Vec<TokenStream> = body_stmts?;
-    if let Some(frame) = ctx.fstring_local_types.last_mut() {
+    if let Some(frame) = ctx.active_fstring_frame_mut() {
         invalidate_bound_names_in_stmts(body, frame);
     }
 
@@ -147,9 +141,9 @@ pub(crate) fn codegen_try_stmt(
     let handler_stmts: Vec<TokenStream> = if let Some(handler) = handlers.first() {
         ctx.push_fstring_scope_clone();
         if let (Some(exc_name), Some(frame)) =
-            (handler.name.as_deref(), ctx.fstring_local_types.last_mut())
+            (handler.name.as_deref(), ctx.active_fstring_frame_mut())
         {
-            frame.remove(exc_name);
+            frame.insert(exc_name.to_string(), None);
         }
         let stmts = handler.body.iter().map(|s| s.to_rust_tokens(ctx)).collect::<Result<Vec<_>>>();
         ctx.pop_fstring_scope();
@@ -157,10 +151,10 @@ pub(crate) fn codegen_try_stmt(
     } else {
         vec![]
     };
-    if let Some(frame) = ctx.fstring_local_types.last_mut() {
+    if let Some(frame) = ctx.active_fstring_frame_mut() {
         for handler in handlers {
             if let Some(name) = &handler.name {
-                frame.remove(name);
+                frame.insert(name.clone(), None);
             }
             invalidate_bound_names_in_stmts(&handler.body, frame);
         }

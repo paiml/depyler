@@ -95,15 +95,18 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             })
             .collect();
 
-        // DEPYLER-1202: Convert body expression with captured variable substitution
-        // For captured variables that we cloned, we need to reference the clone
-        let body_expr = if clone_mappings.is_empty() {
-            body.to_rust_expr(self.ctx)?
+        // DEPYLER-1202: Convert body expression with captured variable substitution.
+        // Shadow lambda parameters in fstring_local_types so a lambda binder cannot
+        // inherit an outer local type or fall through to a module constant.
+        self.ctx.push_fstring_shadowed_scope(params.iter().cloned());
+        let body_expr_res = if clone_mappings.is_empty() {
+            body.to_rust_expr(self.ctx)
         } else {
-            // Substitute captured variables with their cloned versions in the body
             let substituted_body = self.substitute_captured_vars(body, &clone_mappings);
-            substituted_body.to_rust_expr(self.ctx)?
+            substituted_body.to_rust_expr(self.ctx)
         };
+        self.ctx.pop_fstring_scope();
+        let body_expr = body_expr_res?;
 
         // Generate closure
         // DEPYLER-0837: Use `move` closures to match Python's closure semantics
@@ -315,11 +318,7 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
 
         if let Some(spec) = format_spec {
             let declared = |e: &HirExpr| match e {
-                HirExpr::Var(name) => self.ctx.lookup_fstring_var_type(name).or_else(|| {
-                    (!self.ctx.is_declared(name))
-                        .then(|| self.ctx.module_constant_types.get(name).cloned())
-                        .flatten()
-                }),
+                HirExpr::Var(name) => self.ctx.lookup_fstring_var_or_const(name),
                 HirExpr::Call { func, .. } => self.ctx.function_return_types.get(func).cloned(),
                 HirExpr::Attribute { value, attr } => match value.as_ref() {
                     HirExpr::Var(obj) if obj == "self" => {
@@ -761,10 +760,18 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         if generators.is_empty() {
             bail!("Generator expression must have at least one generator");
         }
-        if generators.len() == 1 {
-            return self.convert_single_generator(element, &generators[0]);
-        }
-        self.convert_nested_generators(element, generators)
+        let binders: Vec<String> = generators
+            .iter()
+            .flat_map(|g| crate::rust_gen::fstring_spec::extract_target_ident_names(&g.target))
+            .collect();
+        self.ctx.push_fstring_shadowed_scope(binders);
+        let res = if generators.len() == 1 {
+            self.convert_single_generator(element, &generators[0])
+        } else {
+            self.convert_nested_generators(element, generators)
+        };
+        self.ctx.pop_fstring_scope();
+        res
     }
 
     fn convert_single_generator(

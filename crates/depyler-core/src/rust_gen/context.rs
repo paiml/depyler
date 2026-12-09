@@ -128,9 +128,13 @@ pub struct CodeGenContext<'a> {
     pub returns_impl_iterator: bool,
     pub var_types: HashMap<String, Type>,
     /// GH-286: Flow-sensitive, branch/loop-invalidated local variable type stack
-    /// used by `fstring_spec` during free-function codegen. Empty outside function
-    /// bodies (unit tests constructing bare contexts fall back to `var_types`).
-    pub fstring_local_types: Vec<HashMap<String, Type>>,
+    /// used by `fstring_spec` during free-function codegen.
+    ///
+    /// Each slot is `Some(map)` inside a function or `None` outside (matching
+    /// `enter_scope`/`exit_scope` 1-to-1). Inside `map`, `Some(ty)` is a proven
+    /// local type and `None` is a tombstone blocking fallthrough to
+    /// `module_constant_types`.
+    pub fstring_local_types: Vec<Option<HashMap<String, Option<Type>>>>,
     pub class_names: HashSet<String>,
     pub mutating_methods: HashMap<String, HashSet<String>>,
     /// DEPYLER-0737: Track property method names across all classes
@@ -409,12 +413,11 @@ impl<'a> CodeGenContext<'a> {
     /// Enter a new lexical scope
     ///
     /// # Complexity
-    /// 2 (push + optional f-string type frame clone)
+    /// 1 (parallel push preserving 1-to-1 alignment with `exit_scope`)
     pub fn enter_scope(&mut self) {
         self.declared_vars.push(HashSet::new());
-        if let Some(current) = self.fstring_local_types.last().cloned() {
-            self.fstring_local_types.push(current);
-        }
+        let cloned = self.fstring_local_types.last().cloned().flatten();
+        self.fstring_local_types.push(cloned);
     }
 
     /// Exit the current lexical scope
@@ -426,22 +429,33 @@ impl<'a> CodeGenContext<'a> {
         self.fstring_local_types.pop();
     }
 
-    /// Push a fresh flow-sensitive f-string type frame seeded from concrete parameters.
+    /// Push a fresh flow-sensitive f-string type frame seeded from concrete parameters
+    /// (with `Unknown`-typed parameters tombstoned so they cannot fall through to
+    /// module constants of the same name).
     pub fn push_fstring_param_scope(&mut self, params: &[crate::hir::HirParam]) {
         let mut frame = HashMap::new();
         for param in params {
-            if !matches!(param.ty, Type::Unknown) {
-                frame.insert(param.name.clone(), param.ty.clone());
-            }
+            let entry = (!matches!(param.ty, Type::Unknown)).then(|| param.ty.clone());
+            frame.insert(param.name.clone(), entry);
         }
-        self.fstring_local_types.push(frame);
+        self.fstring_local_types.push(Some(frame));
     }
 
-    /// Push a clone of the active f-string type frame (no-op if no frame is active).
+    /// Push a clone of the active f-string type frame (`None` if outside function codegen).
     pub fn push_fstring_scope_clone(&mut self) {
-        if let Some(current) = self.fstring_local_types.last().cloned() {
-            self.fstring_local_types.push(current);
+        let cloned = self.fstring_local_types.last().cloned().flatten();
+        self.fstring_local_types.push(cloned);
+    }
+
+    /// Push a cloned f-string scope with `names` tombstoned (`None`) so lambda
+    /// parameters and comprehension targets cannot inherit outer local types or
+    /// fall through to `module_constant_types`.
+    pub fn push_fstring_shadowed_scope(&mut self, names: impl IntoIterator<Item = String>) {
+        let mut frame = self.fstring_local_types.last().cloned().flatten().unwrap_or_default();
+        for name in names {
+            frame.insert(name, None);
         }
+        self.fstring_local_types.push(Some(frame));
     }
 
     /// Pop the current flow-sensitive f-string type frame.
@@ -449,14 +463,25 @@ impl<'a> CodeGenContext<'a> {
         self.fstring_local_types.pop();
     }
 
-    /// Look up a variable's provable type for f-string format spec translation.
-    /// Uses the flow-sensitive stack when active; falls back to `var_types` only
-    /// when invoked outside function codegen (e.g. standalone expression unit tests).
-    pub fn lookup_fstring_var_type(&self, name: &str) -> Option<Type> {
-        if let Some(frame) = self.fstring_local_types.last() {
-            frame.get(name).cloned()
-        } else {
-            self.var_types.get(name).cloned()
+    /// Active mutable f-string type frame, if inside a function or shadowed binder scope.
+    pub fn active_fstring_frame_mut(&mut self) -> Option<&mut HashMap<String, Option<Type>>> {
+        self.fstring_local_types.last_mut().and_then(|opt| opt.as_mut())
+    }
+
+    /// Look up a variable's provable type for f-string format spec translation,
+    /// falling back to `module_constant_types` only when `name` has no local
+    /// entry or tombstone. Falls back to `var_types` only when outside function
+    /// codegen (no active `Some(frame)`).
+    pub fn lookup_fstring_var_or_const(&self, name: &str) -> Option<Type> {
+        match self.fstring_local_types.last().and_then(|opt| opt.as_ref()) {
+            Some(frame) => match frame.get(name) {
+                Some(Some(ty)) => Some(ty.clone()),
+                Some(None) => None,
+                None => self.module_constant_types.get(name).cloned(),
+            },
+            None => {
+                self.var_types.get(name).or_else(|| self.module_constant_types.get(name)).cloned()
+            }
         }
     }
 

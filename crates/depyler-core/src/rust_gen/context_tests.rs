@@ -492,46 +492,145 @@ fn test_exit_scope_on_empty_does_not_panic() {
 
 #[test]
 fn test_fstring_local_types_scope_stack_and_fallback() {
+    use crate::hir::{AssignTarget, HirExpr, HirFunction, HirParam, HirStmt, Literal};
+    use crate::rust_gen::context::RustCodeGen;
+
     let mut ctx = CodeGenContext::default();
+    ctx.module_constant_types.insert("RATE".to_string(), Type::Float);
 
-    // Empty stack: push_fstring_scope_clone is a no-op and lookup falls back to var_types.
+    // Empty stack: push_fstring_scope_clone pushes None (matching pop 1-to-1)
+    // and lookup falls back to var_types then module_constant_types.
     ctx.push_fstring_scope_clone();
-    assert!(ctx.fstring_local_types.is_empty());
+    assert_eq!(ctx.fstring_local_types.len(), 1);
     ctx.var_types.insert("legacy".to_string(), Type::Float);
-    assert_eq!(ctx.lookup_fstring_var_type("legacy"), Some(Type::Float));
+    assert_eq!(ctx.lookup_fstring_var_or_const("legacy"), Some(Type::Float));
+    assert_eq!(ctx.lookup_fstring_var_or_const("RATE"), Some(Type::Float));
+    ctx.pop_fstring_scope();
+    assert!(ctx.fstring_local_types.is_empty());
 
-    // Active function frame ignores var_types and seeds only concrete (non-Unknown) params.
+    // enter_scope before push_fstring_param_scope remains 1-to-1 balanced on exit_scope.
+    ctx.enter_scope();
     let params = vec![
-        crate::hir::HirParam::new("rate".to_string(), Type::Float),
-        crate::hir::HirParam::new("dyn_arg".to_string(), Type::Unknown),
+        HirParam::new("rate".to_string(), Type::Float),
+        HirParam::new("RATE".to_string(), Type::Unknown),
     ];
     ctx.push_fstring_param_scope(&params);
-    assert_eq!(ctx.lookup_fstring_var_type("rate"), Some(Type::Float));
-    assert_eq!(ctx.lookup_fstring_var_type("dyn_arg"), None);
-    assert_eq!(ctx.lookup_fstring_var_type("legacy"), None);
+    assert_eq!(ctx.lookup_fstring_var_or_const("rate"), Some(Type::Float));
+    // Unknown-typed param named RATE is tombstoned -> must NOT fall through to module constant.
+    assert_eq!(ctx.lookup_fstring_var_or_const("RATE"), None);
+    assert_eq!(ctx.lookup_fstring_var_or_const("legacy"), None);
 
-    // enter_scope / exit_scope isolates branch mutations cleanly.
+    // Nested enter_scope / exit_scope isolates branch mutations cleanly.
     ctx.enter_scope();
-    if let Some(frame) = ctx.fstring_local_types.last_mut() {
-        frame.insert("rate".to_string(), Type::String);
+    if let Some(frame) = ctx.active_fstring_frame_mut() {
+        frame.insert("rate".to_string(), Some(Type::String));
     }
-    assert_eq!(ctx.lookup_fstring_var_type("rate"), Some(Type::String));
+    assert_eq!(ctx.lookup_fstring_var_or_const("rate"), Some(Type::String));
     ctx.exit_scope();
-    assert_eq!(ctx.lookup_fstring_var_type("rate"), Some(Type::Float));
+    assert_eq!(ctx.lookup_fstring_var_or_const("rate"), Some(Type::Float));
 
     // push_fstring_scope_clone isolates without altering declared_vars.
     let declared_depth = ctx.declared_vars.len();
     ctx.push_fstring_scope_clone();
     assert_eq!(ctx.declared_vars.len(), declared_depth);
-    if let Some(frame) = ctx.fstring_local_types.last_mut() {
-        frame.remove("rate");
+    if let Some(frame) = ctx.active_fstring_frame_mut() {
+        frame.insert("rate".to_string(), None);
     }
-    assert_eq!(ctx.lookup_fstring_var_type("rate"), None);
+    assert_eq!(ctx.lookup_fstring_var_or_const("rate"), None);
     ctx.pop_fstring_scope();
-    assert_eq!(ctx.lookup_fstring_var_type("rate"), Some(Type::Float));
+    assert_eq!(ctx.lookup_fstring_var_or_const("rate"), Some(Type::Float));
 
-    // Popping the function frame restores the empty fallback.
+    // push_fstring_shadowed_scope tombstones binders and restores cleanly on pop.
+    ctx.push_fstring_shadowed_scope(vec!["rate".to_string()]);
+    assert_eq!(ctx.lookup_fstring_var_or_const("rate"), None);
     ctx.pop_fstring_scope();
+    assert_eq!(ctx.lookup_fstring_var_or_const("rate"), Some(Type::Float));
+
+    // Nested FunctionDef error path restores outer fstring_local_types intact.
+    let bad_fstring = HirExpr::FString {
+        parts: vec![crate::hir::FStringPart::Expr(Box::new(
+            crate::hir::fstring_format::wrap_fstring_format_spec(
+                HirExpr::Var("x".to_string()),
+                ".2f".to_string(),
+            ),
+        ))],
+    };
+    let bad_nested = HirStmt::FunctionDef {
+        name: "inner".to_string(),
+        params: Box::new(smallvec::smallvec![HirParam::new("x".to_string(), Type::Unknown)]),
+        ret_type: Type::String,
+        body: vec![HirStmt::Return(Some(bad_fstring.clone()))],
+        docstring: None,
+    };
+    assert!(bad_nested.to_rust_tokens(&mut ctx).is_err());
+    assert_eq!(
+        ctx.lookup_fstring_var_or_const("rate"),
+        Some(Type::Float),
+        "outer frame must remain intact after nested def error"
+    );
+
+    ctx.pop_fstring_scope();
+    ctx.exit_scope();
     assert!(ctx.fstring_local_types.is_empty());
-    assert_eq!(ctx.lookup_fstring_var_type("legacy"), Some(Type::Float));
+
+    // HirFunction::to_rust_tokens balances stack on success AND on both regular & generator errors,
+    // and sets #[tokio::main] + needs_tokio=true (non-NASA) vs sync pub fn main (NASA).
+    let bad_fn = HirFunction {
+        name: "bad".to_string(),
+        params: smallvec::smallvec![HirParam::new("x".to_string(), Type::Unknown)],
+        ret_type: Type::String,
+        body: vec![HirStmt::Return(Some(bad_fstring.clone()))],
+        properties: crate::hir::FunctionProperties::default(),
+        annotations: Default::default(),
+        docstring: None,
+    };
+    assert!(bad_fn.to_rust_tokens(&mut ctx).is_err());
+    assert!(ctx.fstring_local_types.is_empty());
+
+    let mut bad_gen = bad_fn;
+    bad_gen.name = "bad_gen".to_string();
+    bad_gen.properties.is_generator = true;
+    bad_gen.body = vec![HirStmt::Expr(HirExpr::Yield { value: Some(Box::new(bad_fstring)) })];
+    assert!(bad_gen.to_rust_tokens(&mut ctx).is_err());
+    assert!(ctx.fstring_local_types.is_empty());
+
+    // Async main in non-NASA mode emits #[tokio::main] and sets ctx.needs_tokio.
+    let non_nasa_mapper: &'static crate::type_mapper::TypeMapper =
+        Box::leak(Box::new(crate::type_mapper::TypeMapper::new().with_nasa_mode(false)));
+    let mut async_ctx = CodeGenContext::default();
+    async_ctx.type_mapper = non_nasa_mapper;
+    let mut async_main = HirFunction {
+        name: "main".to_string(),
+        params: smallvec::smallvec![],
+        ret_type: Type::None,
+        body: vec![HirStmt::Assign {
+            target: AssignTarget::Symbol("v".to_string()),
+            value: HirExpr::Literal(Literal::Float(1.5)),
+            type_annotation: None,
+        }],
+        properties: crate::hir::FunctionProperties { is_async: true, ..Default::default() },
+        annotations: Default::default(),
+        docstring: None,
+    };
+    let non_nasa_tokens =
+        async_main.to_rust_tokens(&mut async_ctx).expect("async main non-NASA").to_string();
+    assert!(non_nasa_tokens.contains("tokio :: main"), "expected tokio::main: {non_nasa_tokens}");
+    assert!(async_ctx.needs_tokio, "non-NASA async main must set needs_tokio");
+    assert!(async_ctx.fstring_local_types.is_empty());
+
+    // Async main in NASA mode emits sync `pub fn main` without #[tokio::main].
+    let mut nasa_ctx = CodeGenContext::default();
+    let nasa_tokens =
+        async_main.to_rust_tokens(&mut nasa_ctx).expect("async main NASA").to_string();
+    assert!(!nasa_tokens.contains("tokio :: main"), "NASA mode must not emit tokio::main");
+    assert!(!nasa_ctx.needs_tokio);
+    assert!(nasa_ctx.fstring_local_types.is_empty());
+
+    // Async non-main helper in non-NASA mode emits `pub async fn` without #[tokio::main].
+    async_main.name = "worker".to_string();
+    let helper_tokens =
+        async_main.to_rust_tokens(&mut async_ctx).expect("async helper non-NASA").to_string();
+    assert!(helper_tokens.contains("pub async fn worker"));
+    assert!(!helper_tokens.contains("tokio :: main"));
+    assert!(async_ctx.fstring_local_types.is_empty());
 }
