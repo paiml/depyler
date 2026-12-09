@@ -25,6 +25,58 @@ pub enum SpecValueKind {
     Float,
 }
 
+/// Integer radix formatting kind for Python sign-and-magnitude wrappers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadixKind {
+    LowerHex,
+    UpperHex,
+    Binary,
+    Octal,
+}
+
+/// Argument adapter paired with a translated placeholder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecAdapter {
+    Direct,
+    SignedRadix(RadixKind),
+    IntAsPythonFloat { upper: bool },
+    PythonFloat { upper: bool },
+}
+
+/// Translate `spec` for a value of `kind`, allowing only combinations whose
+/// Rust output equals Python's, and return the paired argument adapter.
+pub fn translate_for_kind_with_adapter(
+    spec: &str,
+    kind: SpecValueKind,
+) -> Result<(String, SpecAdapter)> {
+    let placeholder = translate_python_format_spec(spec)?;
+    if spec.is_empty() {
+        return Ok((placeholder, SpecAdapter::Direct));
+    }
+    let parsed = parse_python_format_spec(spec)?;
+    if !kind_allows(&parsed, kind) {
+        bail!("Unsupported f-string format spec '{spec}' for a {kind:?} value: Rust std::fmt would not print what Python prints");
+    }
+    let adapter = adapter_for_spec(&parsed, kind);
+    Ok((placeholder, adapter))
+}
+
+fn adapter_for_spec(parsed: &ParsedFormatSpec, kind: SpecValueKind) -> SpecAdapter {
+    match (kind, parsed.raw_ty) {
+        (SpecValueKind::Int, Some('x')) => SpecAdapter::SignedRadix(RadixKind::LowerHex),
+        (SpecValueKind::Int, Some('X')) => SpecAdapter::SignedRadix(RadixKind::UpperHex),
+        (SpecValueKind::Int, Some('b')) => SpecAdapter::SignedRadix(RadixKind::Binary),
+        (SpecValueKind::Int, Some('o')) => SpecAdapter::SignedRadix(RadixKind::Octal),
+        (SpecValueKind::Int, Some(ty @ ('f' | 'F'))) => {
+            SpecAdapter::IntAsPythonFloat { upper: ty == 'F' }
+        }
+        (SpecValueKind::Float, Some(ty @ ('f' | 'F'))) => {
+            SpecAdapter::PythonFloat { upper: ty == 'F' }
+        }
+        _ => SpecAdapter::Direct,
+    }
+}
+
 /// Translate `spec` for a value of `kind`, allowing only combinations whose
 /// Rust output equals Python's.
 ///
@@ -35,11 +87,7 @@ pub enum SpecValueKind {
 /// assert!(translate_for_kind(">8", SpecValueKind::Float).is_err());
 /// ```
 pub fn translate_for_kind(spec: &str, kind: SpecValueKind) -> Result<String> {
-    let placeholder = translate_python_format_spec(spec)?;
-    if spec.is_empty() || kind_allows(&parse_python_format_spec(spec)?, kind) {
-        return Ok(placeholder);
-    }
-    bail!("Unsupported f-string format spec '{spec}' for a {kind:?} value: Rust std::fmt would not print what Python prints")
+    translate_for_kind_with_adapter(spec, kind).map(|(placeholder, _)| placeholder)
 }
 
 fn kind_allows(parsed: &ParsedFormatSpec, kind: SpecValueKind) -> bool {

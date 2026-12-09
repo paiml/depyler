@@ -321,6 +321,13 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                     .get(name)
                     .or_else(|| self.ctx.module_constant_types.get(name))
                     .cloned(),
+                HirExpr::Call { func, .. } => self.ctx.function_return_types.get(func).cloned(),
+                HirExpr::Attribute { value, attr } => match value.as_ref() {
+                    HirExpr::Var(obj) if obj == "self" => {
+                        self.ctx.class_field_types.get(attr).cloned()
+                    }
+                    _ => None,
+                },
                 _ => None,
             };
             return crate::rust_gen::fstring_spec::apply_format_spec(

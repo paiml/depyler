@@ -51,22 +51,53 @@ pub(crate) fn convert_method_body_stmts(
 ) -> Result<Vec<syn::Stmt>> {
     // DEPYLER-0713: Pre-analyze which variables need to be mutable
     let mutable_vars = find_mutable_vars_in_body(stmts);
+    let mut local_types = param_types.clone();
 
-    stmts
-        .iter()
-        .map(|stmt| {
-            convert_method_stmt(
-                stmt,
-                type_mapper,
-                is_classmethod,
-                vararg_functions,
-                param_types,
-                class_field_types,
-                &mutable_vars,
-                ret_type,
-            )
-        })
-        .collect()
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        let converted = convert_method_stmt(
+            stmt,
+            type_mapper,
+            is_classmethod,
+            vararg_functions,
+            &local_types,
+            class_field_types,
+            &mutable_vars,
+            ret_type,
+        )?;
+        record_method_local_type(stmt, &mut local_types, class_field_types);
+        out.push(converted);
+    }
+    Ok(out)
+}
+
+fn record_method_local_type(
+    stmt: &HirStmt,
+    local_types: &mut std::collections::HashMap<String, Type>,
+    class_field_types: &std::collections::HashMap<String, Type>,
+) {
+    let HirStmt::Assign { target: AssignTarget::Symbol(name), type_annotation, value } = stmt
+    else {
+        return;
+    };
+    let declared = |e: &HirExpr| match e {
+        HirExpr::Var(v) => local_types.get(v).cloned(),
+        HirExpr::Attribute { value, attr } => match value.as_ref() {
+            HirExpr::Var(obj) if obj == "self" => class_field_types.get(attr).cloned(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let inferred = type_annotation
+        .as_ref()
+        .filter(|t| !matches!(t, Type::Unknown))
+        .cloned()
+        .or_else(|| crate::rust_gen::fstring_spec::proven_type(value, &declared));
+    if let Some(ty) = inferred {
+        local_types.insert(name.clone(), ty);
+    } else {
+        local_types.remove(name);
+    }
 }
 
 /// DEPYLER-0720: Convert a single statement with class field type awareness

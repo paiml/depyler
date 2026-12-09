@@ -198,10 +198,10 @@ fn test_gh286_signed_radix_matches_python() {
 
 #[test]
 fn test_gh286_class_method_signed_radix() {
-    let code = transpile(
-        "class R:\n    def __init__(self, v: int):\n        self.v = v\n\n    def render(self, n: int) -> str:\n        return f\"{n:x}\"\n",
+    run_generated(
+        "class R:\n    def __init__(self, v: int):\n        self.v = v\n\n    def render(self, n: int) -> str:\n        return f\"{n:x}|{n:#X}|{self.v:08b}\"\n",
+        "    assert_eq!(generated::R::new(-5).render(-42), \"-2a|-0X2A|-0000101\");\n    assert_eq!(generated::R::new(5).render(42), \"2a|0X2A|00000101\");",
     );
-    assert!(code.contains("pad_integral"), "expected sign-aware radix wrapper in:\n{code}");
 }
 
 #[test]
@@ -240,8 +240,8 @@ fn test_gh286_specs_rust_cannot_reproduce_are_refused() {
 #[test]
 fn test_gh286_computed_numbers_with_fixed_point_match_python() {
     run_generated(
-        "def calc(n: int, x: float) -> str:\n    return f\"{n * 2:.2f}|{3:.1f}|{-n:.1f}|{n + x:.2f}|{len('ab'):.1f}|{n / 2:.2f}|{n // 2:.1f}|{n % 3:F}|{n - 7:+05d}\"\n",
-        "    assert_eq!(generated::calc(5, 0.5), \"10.00|3.0|-5.0|5.50|2.0|2.50|2.0|2.000000|-0002\");",
+        "def helper() -> float:\n    return 2.5\n\ndef calc(n: int, x: float) -> str:\n    return f\"{n * 2:.2f}|{3:.1f}|{-n:.1f}|{n + x:.2f}|{len('ab'):.1f}|{n / 2:.2f}|{n // 2:.1f}|{n % 3:F}|{n - 7:+05d}|{helper():.2f}|{abs(n):.1f}\"\n",
+        "    assert_eq!(generated::calc(5, 0.5), \"10.00|3.0|-5.0|5.50|2.0|2.50|2.0|2.000000|-0002|2.50|5.0\");\n    assert_eq!(generated::calc(-7, 0.5), \"-14.00|3.0|7.0|-6.50|2.0|-3.50|-4.0|2.000000|-0014|2.50|7.0\");",
     );
 }
 
@@ -264,6 +264,27 @@ fn test_gh286_class_method_fixed_point_on_int_matches_python() {
     run_generated(
         "class R:\n    def __init__(self, v: int):\n        self.v = v\n\n    def render(self, n: int) -> str:\n        return f\"{n:.2f}|{self.v:.1f}|{n * 2:.2f}\"\n",
         "    assert_eq!(generated::R::new(3).render(5), \"5.00|3.0|10.00\");",
+    );
+}
+
+#[test]
+fn test_gh286_class_method_local_variable_matches_python() {
+    run_generated(
+        "class R:\n    def __init__(self, v: int):\n        self.v = v\n\n    def render(self) -> str:\n        total = 1.5\n        scaled = self.v * 2\n        return f\"{total:.2f}|{scaled:.1f}\"\n",
+        "    assert_eq!(generated::R::new(3).render(), \"1.50|6.0\");",
+    );
+}
+
+#[test]
+fn test_gh286_literal_braces_print_and_dce_with_spec() {
+    run_generated(
+        "def fmt_braces(y: float) -> str:\n    local_rate = y * 2.0\n    return f\"{{x}} {local_rate:.2f}\"\n\nclass B:\n    def __init__(self, v: int):\n        self.v = v\n\n    def show(self) -> str:\n        return f\"{{k}} {self.v:04d}\"\n\ndef emit_print(rate: float) -> None:\n    print(f\"rate={rate:.2f}\")\n",
+        "    assert_eq!(generated::fmt_braces(1.57), \"{x} 3.14\");\n    assert_eq!(generated::B::new(7).show(), \"{k} 0007\");\n    generated::emit_print(0.25);",
+    );
+    let code = transpile("def emit_print(rate: float) -> None:\n    print(f\"rate={rate:.2f}\")\n");
+    assert!(
+        !code.contains("__depyler_fstring_format"),
+        "sentinel must never leak into generated Rust:\n{code}"
     );
 }
 

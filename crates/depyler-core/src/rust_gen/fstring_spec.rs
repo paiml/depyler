@@ -5,12 +5,15 @@
 //!
 //! Contract: `.pmat-tickets/GH-286-fstring-format-spec.yaml`
 
-use crate::hir::fstring_format::{translate_for_kind, translate_python_format_spec, SpecValueKind};
+use crate::hir::fstring_format::{
+    translate_for_kind_with_adapter, translate_python_format_spec, RadixKind, SpecAdapter,
+    SpecValueKind,
+};
 use crate::hir::{BinOp, HirExpr, Literal, Type, UnaryOp};
 use anyhow::{bail, Result};
 use syn::parse_quote;
 
-/// Declared type of a name or attribute, supplied by the calling codegen path.
+/// Declared type of a name, attribute, or function call, supplied by the calling codegen path.
 pub(crate) type DeclaredType<'a> = &'a dyn Fn(&HirExpr) -> Option<Type>;
 
 /// Translate `spec` for `value` and adapt `arg` so the Rust prints what Python prints.
@@ -25,20 +28,37 @@ pub(crate) fn apply_format_spec(
     let Some(kind) = proven_kind(value, declared) else {
         bail!("Unsupported f-string format spec '{spec}': the value is not provably str, int or float");
     };
-    let placeholder = translate_for_kind(spec, kind)?;
-    let arg = match spec.chars().last() {
-        Some('x') => signed_radix(arg, parse_quote!(LowerHex), "{:x}", "0x"),
-        Some('X') => signed_radix(arg, parse_quote!(UpperHex), "{:X}", "0X"),
-        Some('b') => signed_radix(arg, parse_quote!(Binary), "{:b}", "0b"),
-        Some('o') => signed_radix(arg, parse_quote!(Octal), "{:o}", "0o"),
-        // Rust ignores precision on integers, so `f` must see a float
-        Some(ty @ ('f' | 'F')) if kind == SpecValueKind::Int => {
-            python_float(parse_quote! { ((#arg).clone() as f64) }, ty == 'F')
+    let (placeholder, adapter) = translate_for_kind_with_adapter(spec, kind)?;
+    let arg = match adapter {
+        SpecAdapter::SignedRadix(RadixKind::LowerHex) => {
+            signed_radix(arg, parse_quote!(LowerHex), "{:x}", "0x")
         }
-        Some(ty @ ('f' | 'F')) => python_float(parse_quote! { (#arg).clone() }, ty == 'F'),
-        _ => arg,
+        SpecAdapter::SignedRadix(RadixKind::UpperHex) => {
+            signed_radix(arg, parse_quote!(UpperHex), "{:X}", "0X")
+        }
+        SpecAdapter::SignedRadix(RadixKind::Binary) => {
+            signed_radix(arg, parse_quote!(Binary), "{:b}", "0b")
+        }
+        SpecAdapter::SignedRadix(RadixKind::Octal) => {
+            signed_radix(arg, parse_quote!(Octal), "{:o}", "0o")
+        }
+        // Rust ignores precision on integers, so `f` must see a float
+        SpecAdapter::IntAsPythonFloat { upper } => {
+            python_float(parse_quote! { ((#arg).clone() as f64) }, upper)
+        }
+        SpecAdapter::PythonFloat { upper } => python_float(parse_quote! { (#arg).clone() }, upper),
+        SpecAdapter::Direct => arg,
     };
     Ok((placeholder, arg))
+}
+
+/// Infer a provable `str`, `int`, or `float` HIR `Type` for local bindings in direct rules.
+pub(crate) fn proven_type(value: &HirExpr, declared: DeclaredType<'_>) -> Option<Type> {
+    match proven_kind(value, declared)? {
+        SpecValueKind::Str => Some(Type::String),
+        SpecValueKind::Int => Some(Type::Int),
+        SpecValueKind::Float => Some(Type::Float),
+    }
 }
 
 fn proven_kind(value: &HirExpr, declared: DeclaredType<'_>) -> Option<SpecValueKind> {
@@ -47,7 +67,7 @@ fn proven_kind(value: &HirExpr, declared: DeclaredType<'_>) -> Option<SpecValueK
         HirExpr::Literal(Literal::Int(_)) => Some(SpecValueKind::Int),
         HirExpr::Literal(Literal::Float(_)) => Some(SpecValueKind::Float),
         HirExpr::Var(_) | HirExpr::Attribute { .. } => kind_of_type(&declared(value)?),
-        HirExpr::Call { func, .. } if func == "len" => Some(SpecValueKind::Int),
+        HirExpr::Call { func, args, .. } => call_kind(func, args, value, declared),
         HirExpr::Unary { op: UnaryOp::Neg | UnaryOp::Pos, operand } => {
             proven_kind(operand, declared).filter(|k| *k != SpecValueKind::Str)
         }
@@ -55,6 +75,23 @@ fn proven_kind(value: &HirExpr, declared: DeclaredType<'_>) -> Option<SpecValueK
             binary_kind(*op, proven_kind(left, declared)?, proven_kind(right, declared)?)
         }
         _ => None,
+    }
+}
+
+fn call_kind(
+    func: &str,
+    args: &[HirExpr],
+    call_expr: &HirExpr,
+    declared: DeclaredType<'_>,
+) -> Option<SpecValueKind> {
+    match func {
+        "len" | "int" => Some(SpecValueKind::Int),
+        "float" => Some(SpecValueKind::Float),
+        "str" => Some(SpecValueKind::Str),
+        "abs" if args.len() == 1 => {
+            proven_kind(&args[0], declared).filter(|k| *k != SpecValueKind::Str)
+        }
+        _ => kind_of_type(&declared(call_expr)?),
     }
 }
 

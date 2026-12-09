@@ -8,7 +8,7 @@ description: |
 
 priority: P2
 type: bug
-status: done
+status: in_progress
 github_issue: 286
 parent_issue: 279
 
@@ -42,7 +42,10 @@ contract:
     - test_gh286_class_method_signed_radix
     - test_gh286_fixed_point_on_int_matches_python
     - test_gh286_computed_numbers_with_fixed_point_match_python
+    - test_gh286_non_finite_floats_match_python
     - test_gh286_class_method_fixed_point_on_int_matches_python
+    - test_gh286_class_method_local_variable_matches_python
+    - test_gh286_literal_braces_print_and_dce_with_spec
     - test_gh286_unproven_or_disallowed_values_are_refused
     - test_gh286_specs_rust_cannot_reproduce_are_refused
     - test_gh286_plain_fstring_unchanged
