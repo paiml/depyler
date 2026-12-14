@@ -12,6 +12,7 @@
 //! - [`hir`] - Full HIR types (`HirModule`, `HirFunction`, `HirStmt`, `HirExpr`, Type, etc.)
 //! - [`simplified_hir`] - Simplified HIR for backend usage
 //! - [`error`] - Transpilation error types
+//! - [`walk`] - Reusable HIR statement and expression traversal helpers
 //! - [`decision_trace`] - Decision tracing for CITL training (feature-gated)
 
 // Contract assertions from YAML (pv codegen)
@@ -23,3 +24,4 @@ pub mod decision_trace;
 pub mod error;
 pub mod hir;
 pub mod simplified_hir;
+pub mod walk;
