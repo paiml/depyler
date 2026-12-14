@@ -293,3 +293,186 @@ fn rename_target_handles_all_variants() {
     rename_target(&mut untouched, &HashMap::new());
     assert_eq!(untouched, AssignTarget::Symbol("a".to_string()));
 }
+
+#[test]
+fn rename_expr_respects_comprehension_and_sort_binders() {
+    let ren = HashMap::from([
+        ("x".to_string(), "_div_x".to_string()),
+        ("w".to_string(), "_div_w".to_string()),
+        ("y".to_string(), "_div_y".to_string()),
+        ("z".to_string(), "_div_z".to_string()),
+    ]);
+
+    let mut list_comp = HirExpr::ListComp {
+        element: Box::new(HirExpr::Tuple(vec![var("x"), var("y"), var("z")])),
+        generators: vec![
+            HirComprehension {
+                target: "(x, w)".to_string(),
+                iter: Box::new(var("x")),
+                conditions: vec![var("w"), var("z")],
+            },
+            HirComprehension {
+                target: "y".to_string(),
+                iter: Box::new(HirExpr::Tuple(vec![var("x"), var("y")])),
+                conditions: vec![var("x"), var("y"), var("z")],
+            },
+        ],
+    };
+    rename_expr(&mut list_comp, &ren);
+    assert_eq!(
+        list_comp,
+        HirExpr::ListComp {
+            element: Box::new(HirExpr::Tuple(vec![var("x"), var("y"), var("_div_z")])),
+            generators: vec![
+                HirComprehension {
+                    target: "(x, w)".to_string(),
+                    iter: Box::new(var("_div_x")),
+                    conditions: vec![var("w"), var("_div_z")],
+                },
+                HirComprehension {
+                    target: "y".to_string(),
+                    iter: Box::new(HirExpr::Tuple(vec![var("x"), var("_div_y")])),
+                    conditions: vec![var("x"), var("y"), var("_div_z")],
+                },
+            ],
+        }
+    );
+
+    let mut set_comp = HirExpr::SetComp {
+        element: Box::new(HirExpr::Tuple(vec![var("x"), var("z")])),
+        generators: vec![HirComprehension {
+            target: "x".to_string(),
+            iter: Box::new(var("x")),
+            conditions: vec![],
+        }],
+    };
+    rename_expr(&mut set_comp, &ren);
+    assert_eq!(
+        set_comp,
+        HirExpr::SetComp {
+            element: Box::new(HirExpr::Tuple(vec![var("x"), var("_div_z")])),
+            generators: vec![HirComprehension {
+                target: "x".to_string(),
+                iter: Box::new(var("_div_x")),
+                conditions: vec![],
+            }],
+        }
+    );
+
+    let mut dict_comp = HirExpr::DictComp {
+        key: Box::new(var("x")),
+        value: Box::new(HirExpr::Tuple(vec![var("x"), var("z")])),
+        generators: vec![HirComprehension {
+            target: "x".to_string(),
+            iter: Box::new(var("y")),
+            conditions: vec![],
+        }],
+    };
+    rename_expr(&mut dict_comp, &ren);
+    assert_eq!(
+        dict_comp,
+        HirExpr::DictComp {
+            key: Box::new(var("x")),
+            value: Box::new(HirExpr::Tuple(vec![var("x"), var("_div_z")])),
+            generators: vec![HirComprehension {
+                target: "x".to_string(),
+                iter: Box::new(var("_div_y")),
+                conditions: vec![],
+            }],
+        }
+    );
+
+    let mut gen_exp = HirExpr::GeneratorExp {
+        element: Box::new(HirExpr::Tuple(vec![var("x"), var("z")])),
+        generators: vec![HirComprehension {
+            target: "x".to_string(),
+            iter: Box::new(var("x")),
+            conditions: vec![],
+        }],
+    };
+    rename_expr(&mut gen_exp, &ren);
+    assert_eq!(
+        gen_exp,
+        HirExpr::GeneratorExp {
+            element: Box::new(HirExpr::Tuple(vec![var("x"), var("_div_z")])),
+            generators: vec![HirComprehension {
+                target: "x".to_string(),
+                iter: Box::new(var("_div_x")),
+                conditions: vec![],
+            }],
+        }
+    );
+
+    let mut sort = HirExpr::SortByKey {
+        iterable: Box::new(var("x")),
+        key_params: vec!["x".to_string()],
+        key_body: Box::new(HirExpr::Binary {
+            op: BinOp::Add,
+            left: Box::new(var("x")),
+            right: Box::new(var("y")),
+        }),
+        reverse_expr: Some(Box::new(var("x"))),
+    };
+    rename_expr(&mut sort, &ren);
+    assert_eq!(
+        sort,
+        HirExpr::SortByKey {
+            iterable: Box::new(var("_div_x")),
+            key_params: vec!["x".to_string()],
+            key_body: Box::new(HirExpr::Binary {
+                op: BinOp::Add,
+                left: Box::new(var("x")),
+                right: Box::new(var("_div_y")),
+            }),
+            reverse_expr: Some(Box::new(var("_div_x"))),
+        }
+    );
+}
+
+#[test]
+fn rename_expr_renames_named_expr_target_and_call_func() {
+    let ren = HashMap::from([
+        ("f".to_string(), "_div_f".to_string()),
+        ("x".to_string(), "_div_x".to_string()),
+        ("y".to_string(), "_div_y".to_string()),
+        ("k".to_string(), "_div_k".to_string()),
+    ]);
+
+    let mut walrus = HirExpr::NamedExpr { target: "x".to_string(), value: Box::new(var("y")) };
+    rename_expr(&mut walrus, &ren);
+    assert_eq!(
+        walrus,
+        HirExpr::NamedExpr { target: "_div_x".to_string(), value: Box::new(var("_div_y")) }
+    );
+
+    let mut walrus_keep =
+        HirExpr::NamedExpr { target: "keep".to_string(), value: Box::new(var("x")) };
+    rename_expr(&mut walrus_keep, &ren);
+    assert_eq!(
+        walrus_keep,
+        HirExpr::NamedExpr { target: "keep".to_string(), value: Box::new(var("_div_x")) }
+    );
+
+    let mut call = HirExpr::Call {
+        func: "f".to_string(),
+        args: vec![var("x")],
+        kwargs: vec![("k".to_string(), var("y"))],
+    };
+    rename_expr(&mut call, &ren);
+    assert_eq!(
+        call,
+        HirExpr::Call {
+            func: "_div_f".to_string(),
+            args: vec![var("_div_x")],
+            kwargs: vec![("k".to_string(), var("_div_y"))],
+        }
+    );
+
+    let mut call_keep =
+        HirExpr::Call { func: "keep".to_string(), args: vec![var("x")], kwargs: vec![] };
+    rename_expr(&mut call_keep, &ren);
+    assert_eq!(
+        call_keep,
+        HirExpr::Call { func: "keep".to_string(), args: vec![var("_div_x")], kwargs: vec![] }
+    );
+}

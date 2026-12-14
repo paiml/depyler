@@ -28,10 +28,9 @@ pub fn child_bodies(stmt: &HirStmt) -> Vec<&[HirStmt]> {
 pub fn child_bodies_mut(stmt: &mut HirStmt) -> Vec<&mut [HirStmt]> {
     match stmt {
         HirStmt::If { then_body, else_body, .. } => {
-            [Some(then_body.as_mut_slice()), else_body.as_deref_mut()]
-                .into_iter()
-                .flatten()
-                .collect()
+            let mut out = vec![then_body.as_mut_slice()];
+            out.extend(else_body.as_deref_mut());
+            out
         }
         HirStmt::While { body, .. }
         | HirStmt::For { body, .. }
@@ -63,14 +62,6 @@ fn push_comp_children<'a>(out: &mut Vec<&'a mut HirExpr>, gens: &'a mut [HirComp
     }
 }
 
-fn push_fstring_children<'a>(out: &mut Vec<&'a mut HirExpr>, parts: &'a mut [FStringPart]) {
-    for p in parts {
-        if let FStringPart::Expr(e) = p {
-            out.push(e);
-        }
-    }
-}
-
 /// Returns mutable references to all direct child expressions of `expr`.
 pub fn expr_children_mut(expr: &mut HirExpr) -> Vec<&mut HirExpr> {
     let mut out: Vec<&mut HirExpr> = Vec::new();
@@ -88,11 +79,11 @@ pub fn expr_children_mut(expr: &mut HirExpr) -> Vec<&mut HirExpr> {
         HirExpr::IfExpr { test: a, body: b, orelse: c } => {
             out.extend([a.as_mut(), b.as_mut(), c.as_mut()]);
         }
-        HirExpr::Slice { base, start, stop, step } => {
-            out.push(base);
-            let opts = [start.as_deref_mut(), stop.as_deref_mut(), step.as_deref_mut()];
-            out.extend(opts.into_iter().flatten());
-        }
+        HirExpr::Slice { base, start, stop, step } => out.extend(
+            [Some(base.as_mut()), start.as_deref_mut(), stop.as_deref_mut(), step.as_deref_mut()]
+                .into_iter()
+                .flatten(),
+        ),
         HirExpr::List(xs) | HirExpr::Tuple(xs) | HirExpr::Set(xs) | HirExpr::FrozenSet(xs) => {
             out.extend(xs);
         }
@@ -103,7 +94,10 @@ pub fn expr_children_mut(expr: &mut HirExpr) -> Vec<&mut HirExpr> {
             out.push(o);
             push_call_children(&mut out, args, kwargs);
         }
-        HirExpr::FString { parts } => push_fstring_children(&mut out, parts),
+        HirExpr::FString { parts } => out.extend(parts.iter_mut().filter_map(|p| match p {
+            FStringPart::Expr(e) => Some(e.as_mut()),
+            FStringPart::Literal(_) => None,
+        })),
         HirExpr::ListComp { element: a, generators: gs }
         | HirExpr::SetComp { element: a, generators: gs }
         | HirExpr::GeneratorExp { element: a, generators: gs } => {
@@ -123,26 +117,61 @@ pub fn expr_children_mut(expr: &mut HirExpr) -> Vec<&mut HirExpr> {
     out
 }
 
-/// Recursively renames variable references in `expr` according to `ren`,
-/// respecting `Lambda` parameter shadowing.
+type Ren = HashMap<String, String>;
+
+fn rename_sym(s: &mut String, ren: &Ren) {
+    if let Some(n) = ren.get(s) {
+        *s = n.clone();
+    }
+}
+
+fn without_bound<'a>(ren: &Ren, bound: impl Iterator<Item = &'a str>) -> Ren {
+    let mut sub = ren.clone();
+    for b in bound {
+        sub.remove(b);
+    }
+    sub
+}
+
+fn rename_gens(gens: &mut [HirComprehension], ren: &Ren) -> Ren {
+    let mut cur = ren.clone();
+    for g in gens {
+        rename_expr(&mut g.iter, &cur);
+        let toks = g.target.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        cur = without_bound(&cur, toks.filter(|s| !s.is_empty()));
+        g.conditions.iter_mut().for_each(|c| rename_expr(c, &cur));
+    }
+    cur
+}
+
+/// Recursively renames variable references in `expr`, respecting binder shadowing.
 #[allow(clippy::implicit_hasher)]
 pub fn rename_expr(expr: &mut HirExpr, ren: &HashMap<String, String>) {
     if ren.is_empty() {
         return;
     }
+    if let HirExpr::NamedExpr { target: s, .. } | HirExpr::Call { func: s, .. } = expr {
+        rename_sym(s, ren);
+    }
     match expr {
-        HirExpr::Var(s) => {
-            if let Some(n) = ren.get(s) {
-                *s = n.clone();
-            }
-        }
+        HirExpr::Var(s) => rename_sym(s, ren),
         HirExpr::Lambda { params, body } => {
-            let sub: HashMap<_, _> = ren
-                .iter()
-                .filter(|(k, _)| !params.contains(*k))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            rename_expr(body, &sub);
+            rename_expr(body, &without_bound(ren, params.iter().map(String::as_str)));
+        }
+        HirExpr::SortByKey { iterable, key_params, key_body, reverse_expr } => {
+            rename_expr(iterable, ren);
+            reverse_expr.as_deref_mut().into_iter().for_each(|r| rename_expr(r, ren));
+            rename_expr(key_body, &without_bound(ren, key_params.iter().map(String::as_str)));
+        }
+        HirExpr::ListComp { element, generators }
+        | HirExpr::SetComp { element, generators }
+        | HirExpr::GeneratorExp { element, generators } => {
+            rename_expr(element, &rename_gens(generators, ren));
+        }
+        HirExpr::DictComp { key, value, generators } => {
+            let sub = rename_gens(generators, ren);
+            rename_expr(key, &sub);
+            rename_expr(value, &sub);
         }
         _ => expr_children_mut(expr).into_iter().for_each(|c| rename_expr(c, ren)),
     }
@@ -155,11 +184,7 @@ pub fn rename_target(target: &mut AssignTarget, ren: &HashMap<String, String>) {
         return;
     }
     match target {
-        AssignTarget::Symbol(s) => {
-            if let Some(n) = ren.get(s) {
-                *s = n.clone();
-            }
-        }
+        AssignTarget::Symbol(s) => rename_sym(s, ren),
         AssignTarget::Index { base, index } => {
             rename_expr(base, ren);
             rename_expr(index, ren);
