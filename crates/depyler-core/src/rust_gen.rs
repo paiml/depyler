@@ -29,6 +29,7 @@ pub mod numpy_gen; // Phase 3: NumPy→Trueno codegen
 mod stmt_gen;
 #[path = "rust_gen/stmt_gen_complex.rs"]
 mod stmt_gen_complex; // DEPYLER-COVERAGE-95: Complex statement handlers split from stmt_gen
+mod truediv_widening;
 mod type_gen;
 
 // Helper modules (v3.21.0)
@@ -584,6 +585,8 @@ fn generate_rust_file_internal(
     type_mapper: &crate::type_mapper::TypeMapper,
     initial_var_types: std::collections::HashMap<String, Type>,
 ) -> Result<(String, Vec<cargo_toml_gen::Dependency>)> {
+    let widened_module = truediv_widening::widen_module(module);
+    let module = widened_module.as_ref();
     // DEPYLER-DECOMPOSE Phase 4: Use extracted modules for pipeline phases
 
     // Phase 1: Analyze module (imports, async detection, class metadata)
@@ -620,6 +623,7 @@ fn generate_rust_file_internal(
     ctx.adt_child_to_parent = adt_child_to_parent;
 
     let functions = convert_functions_to_rust(&module.functions, &mut ctx)?;
+    truediv_widening::mark_needed_error_types(module, &mut ctx);
 
     // Phase 6: Assemble all items
     let nasa_mode = ctx.type_mapper.nasa_mode;

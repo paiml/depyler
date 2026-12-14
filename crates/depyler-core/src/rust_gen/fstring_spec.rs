@@ -247,10 +247,11 @@ fn python_float(arg: syn::Expr, upper: bool) -> syn::Expr {
             impl std::fmt::Display for PyFloat {
                 fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                     if self.0.is_finite() {
-                        return std::fmt::Display::fmt(&self.0, f);
+                        std::fmt::Display::fmt(&self.0, f)
+                    } else {
+                        let text = if self.0.is_nan() { #nan } else { #inf };
+                        f.pad_integral(self.0.is_nan() || self.0 > 0.0, "", text)
                     }
-                    let text = if self.0.is_nan() { #nan } else { #inf };
-                    f.pad_integral(self.0.is_nan() || self.0 > 0.0, "", text)
                 }
             }
             PyFloat(#arg)
