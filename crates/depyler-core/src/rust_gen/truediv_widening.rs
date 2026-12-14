@@ -2,188 +2,184 @@
 
 use super::context::CodeGenContext;
 use crate::hir::*;
+use depyler_hir::walk::{child_bodies, child_bodies_mut, rename_expr, rename_target};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+struct Plan {
+    pn: HashSet<String>,
+    fv: HashSet<String>,
+    nested: HashSet<String>,
+    hit: bool,
+}
+
+impl Plan {
+    fn from_func(func: &HirFunction) -> Option<Self> {
+        let pn = func.params.iter().map(|p| p.name.clone()).collect();
+        let fv: HashSet<_> = func
+            .params
+            .iter()
+            .filter(|p| matches!(p.ty, Type::Float))
+            .map(|p| p.name.clone())
+            .collect();
+        let (init_len, mut plan) = (fv.len(), Self { pn, fv, nested: HashSet::new(), hit: false });
+        while plan.scan(&func.body, false) {}
+        (plan.hit || plan.fv.len() > init_len).then_some(plan)
+    }
+
+    fn scan(&mut self, stmts: &[HirStmt], in_nested: bool) -> bool {
+        let mut chg = false;
+        for s in stmts {
+            if let HirStmt::Assign { target: AssignTarget::Symbol(n), value, .. } = s {
+                if expr_is_float(value, &self.fv) {
+                    if self.pn.contains(n) {
+                        self.hit = true;
+                        if in_nested {
+                            self.nested.insert(n.clone());
+                        }
+                    } else {
+                        chg |= self.fv.insert(n.clone());
+                    }
+                }
+            }
+            let cn = in_nested || !matches!(s, HirStmt::Block(_));
+            child_bodies(s).into_iter().for_each(|b| chg |= self.scan(b, cn));
+        }
+        chg
+    }
+
+    fn activate(&self, stmts: &[HirStmt], ren: &mut HashMap<String, String>) {
+        for s in (!self.nested.is_empty()).then_some(stmts).into_iter().flatten() {
+            if let HirStmt::Assign { target: AssignTarget::Symbol(n), .. } = s {
+                if self.nested.contains(n) {
+                    ren.entry(n.clone()).or_insert_with(|| format!("_div_{n}"));
+                }
+            }
+            child_bodies(s).into_iter().for_each(|b| self.activate(b, ren));
+        }
+    }
+
+    fn hoist_nested(&mut self, body: &mut Vec<HirStmt>) -> usize {
+        let mut names: Vec<_> = self.nested.iter().cloned().collect();
+        names.sort();
+        let stmts = names.iter().map(|p| {
+            let r = format!("_div_{p}");
+            self.fv.insert(r.clone());
+            let (target, value) = (AssignTarget::Symbol(r), float_call(HirExpr::Var(p.clone())));
+            HirStmt::Assign { target, value, type_annotation: Some(Type::Float) }
+        });
+        body.splice(0..0, stmts);
+        names.len()
+    }
+
+    fn rewrite_stmts(&mut self, stmts: &mut [HirStmt], ren: &mut HashMap<String, String>) {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Assign { .. } => self.rewrite_assign(stmt, ren),
+                HirStmt::Return(Some(e)) | HirStmt::Expr(e) => rename_expr(e, ren),
+                HirStmt::Raise { exception: a, cause: b } => {
+                    [a, b].into_iter().flatten().for_each(|e| rename_expr(e, ren));
+                }
+                HirStmt::Assert { test, msg } => {
+                    rename_expr(test, ren);
+                    msg.iter_mut().for_each(|e| rename_expr(e, ren));
+                }
+                HirStmt::Block(inner) => self.rewrite_stmts(inner, ren),
+                HirStmt::While { condition, body } => {
+                    self.activate(body, ren);
+                    rename_expr(condition, ren);
+                    self.rewrite_stmts(body, &mut ren.clone());
+                }
+                _ => self.rewrite_compound(stmt, ren),
+            }
+        }
+    }
+
+    fn rewrite_compound(&mut self, stmt: &mut HirStmt, ren: &mut HashMap<String, String>) {
+        if let HirStmt::If { condition: e, .. } | HirStmt::With { context: e, .. } = stmt {
+            rename_expr(e, ren);
+        } else if let HirStmt::For { target, iter, .. } = stmt {
+            rename_expr(iter, ren);
+            rename_target(target, ren);
+        }
+        let bs = child_bodies_mut(stmt);
+        bs.iter().for_each(|b| self.activate(b, ren));
+        bs.into_iter().for_each(|b| self.rewrite_stmts(b, &mut ren.clone()));
+    }
+
+    fn rewrite_assign(&mut self, stmt: &mut HirStmt, ren: &mut HashMap<String, String>) {
+        let HirStmt::Assign { target, value, type_annotation } = stmt else { return };
+        rename_expr(value, ren);
+        let AssignTarget::Symbol(name) = target else { return rename_target(target, ren) };
+        if let Some(new_name) = ren.get(name) {
+            *name = new_name.clone();
+        } else if !self.fv.contains(name) {
+            let can_rebind = self.nested.contains(name) || expr_is_float(value, &self.fv);
+            if !(self.pn.contains(name) && can_rebind) {
+                return;
+            }
+            let rebound = format!("_div_{name}");
+            ren.insert(name.clone(), rebound.clone());
+            self.fv.insert(rebound.clone());
+            *name = rebound;
+        }
+        *type_annotation = Some(Type::Float);
+        promote_int_expr(value, &self.fv);
+    }
+}
+
 pub(super) fn widen_module(module: &HirModule) -> Cow<'_, HirModule> {
-    let plans: Vec<_> = module.functions.iter().map(collect_float_plan).collect();
-    if plans.iter().all(|(fv, pr)| fv.is_empty() && !*pr) {
+    let plans: Vec<_> = module.functions.iter().map(Plan::from_func).collect();
+    if plans.iter().all(Option::is_none) {
         return Cow::Borrowed(module);
     }
     let mut out = module.clone();
-    for (func, (fv, chg)) in out.functions.iter_mut().zip(plans) {
-        if !fv.is_empty() || chg {
-            let pn: HashSet<String> = func.params.iter().map(|p| p.name.clone()).collect();
-            rewrite_stmts(&mut func.body, &pn, &fv, &mut HashMap::new());
-        }
+    for (func, mut p) in out.functions.iter_mut().zip(plans).filter_map(|(f, p)| p.map(|p| (f, p)))
+    {
+        let n = p.hoist_nested(&mut func.body);
+        p.rewrite_stmts(&mut func.body[n..], &mut HashMap::new());
     }
     Cow::Owned(out)
 }
 
 pub(super) fn mark_needed_error_types(module: &HirModule, ctx: &mut CodeGenContext) {
-    if module
-        .functions
-        .iter()
-        .any(|f| f.properties.can_fail && f.properties.error_types == ["ZeroDivisionError"])
-    {
-        ctx.needs_zerodivisionerror = true;
-    }
+    ctx.needs_zerodivisionerror |= module.functions.iter().any(|f| {
+        f.properties.can_fail && f.properties.error_types.iter().any(|e| e == "ZeroDivisionError")
+    });
 }
 
-fn collect_float_plan(func: &HirFunction) -> (HashSet<String>, bool) {
-    let pn: HashSet<String> = func.params.iter().map(|p| p.name.clone()).collect();
-    let mut fv: HashSet<String> = func
-        .params
-        .iter()
-        .filter(|p| matches!(p.ty, Type::Float))
-        .map(|p| p.name.clone())
-        .collect();
-    let (init_len, mut param_rebound) = (fv.len(), false);
-    while scan_stmts(&func.body, &pn, &mut fv, &mut param_rebound) {}
-    let changed = param_rebound || fv.len() > init_len;
-    (if changed { fv } else { HashSet::new() }, param_rebound)
+fn is_non_numeric(e: &HirExpr) -> bool {
+    matches!(e, HirExpr::List(_) | HirExpr::Dict(_) | HirExpr::Tuple(_) | HirExpr::Set(_))
+        || matches!(e, HirExpr::Literal(l) if !matches!(l, Literal::Int(_) | Literal::Float(_)))
+        || matches!(e, HirExpr::Call { func, .. } if func == "Path")
 }
 
 fn expr_is_float(expr: &HirExpr, fv: &HashSet<String>) -> bool {
+    use BinOp::*;
     match expr {
-        HirExpr::Literal(Literal::Float(_)) | HirExpr::Binary { op: BinOp::Div, .. } => true,
+        HirExpr::Literal(Literal::Float(_)) => true,
+        HirExpr::Call { func, .. } => func == "float",
+        HirExpr::Binary { op: Div, left, right } => !is_non_numeric(left) && !is_non_numeric(right),
         HirExpr::Var(n) => fv.contains(n),
-        HirExpr::Unary { operand, .. } => expr_is_float(operand, fv),
-        HirExpr::IfExpr { body, orelse, .. } => {
-            expr_is_float(body, fv) || expr_is_float(orelse, fv)
+        HirExpr::Unary { operand: e, .. } => expr_is_float(e, fv),
+        HirExpr::IfExpr { body: a, orelse: b, .. }
+        | HirExpr::Binary { op: Add | Sub | Mul | Mod | Pow, left: a, right: b } => {
+            expr_is_float(a, fv) || expr_is_float(b, fv)
         }
-        HirExpr::Binary {
-            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod | BinOp::Pow,
-            left,
-            right,
-        } => expr_is_float(left, fv) || expr_is_float(right, fv),
         _ => false,
     }
 }
 
-fn scan_stmts(
-    stmts: &[HirStmt],
-    pn: &HashSet<String>,
-    fv: &mut HashSet<String>,
-    hit: &mut bool,
-) -> bool {
-    let mut chg = false;
-    for s in stmts {
-        match s {
-            HirStmt::Assign { target: AssignTarget::Symbol(n), value, .. }
-                if expr_is_float(value, fv) =>
-            {
-                if pn.contains(n) {
-                    *hit = true;
-                } else {
-                    chg |= fv.insert(n.clone());
-                }
-            }
-            HirStmt::If { then_body, else_body, .. } => {
-                chg |= scan_stmts(then_body, pn, fv, hit)
-                    | else_body.as_deref().is_some_and(|e| scan_stmts(e, pn, fv, hit));
-            }
-            HirStmt::While { body, .. }
-            | HirStmt::For { body, .. }
-            | HirStmt::With { body, .. } => {
-                chg |= scan_stmts(body, pn, fv, hit);
-            }
-            _ => {}
-        }
-    }
-    chg
+fn float_call(arg: HirExpr) -> HirExpr {
+    HirExpr::Call { func: "float".into(), args: vec![arg], kwargs: vec![] }
 }
 
-fn rewrite_stmts(
-    stmts: &mut [HirStmt],
-    pn: &HashSet<String>,
-    fv: &HashSet<String>,
-    ren: &mut HashMap<String, String>,
-) {
-    for stmt in stmts {
-        match stmt {
-            HirStmt::Assign { .. } => rewrite_assign(stmt, pn, fv, ren),
-            HirStmt::Return(Some(e)) | HirStmt::Expr(e) => rename_if_needed(e, ren),
-            HirStmt::If { condition, then_body, else_body } => {
-                rename_if_needed(condition, ren);
-                rewrite_stmts(then_body, pn, fv, ren);
-                if let Some(e) = else_body {
-                    rewrite_stmts(e, pn, fv, ren);
-                }
-            }
-            HirStmt::While { condition: e, body } | HirStmt::For { iter: e, body, .. } => {
-                rename_if_needed(e, ren);
-                rewrite_stmts(body, pn, fv, ren);
-            }
-            HirStmt::With { body, .. } => rewrite_stmts(body, pn, fv, ren),
-            _ => {}
+fn promote_int_expr(v: &mut HirExpr, fv: &HashSet<String>) {
+    if !expr_is_float(v, fv) && !is_non_numeric(v) {
+        match v {
+            HirExpr::Literal(Literal::Int(k)) => *v = HirExpr::Literal(Literal::Float(*k as f64)),
+            HirExpr::FString { .. } | HirExpr::Lambda { .. } => {}
+            _ => *v = float_call(v.clone()),
         }
-    }
-}
-
-fn rewrite_assign(
-    stmt: &mut HirStmt,
-    pn: &HashSet<String>,
-    fv: &HashSet<String>,
-    ren: &mut HashMap<String, String>,
-) {
-    let HirStmt::Assign { target: AssignTarget::Symbol(name), value, type_annotation } = stmt
-    else {
-        return;
-    };
-    rename_if_needed(value, ren);
-    if let Some(new_name) = ren.get(name).cloned() {
-        *name = new_name;
-        *type_annotation = Some(Type::Float);
-    } else if fv.contains(name) {
-        *type_annotation = Some(Type::Float);
-        promote_int_expr(value, fv);
-    } else if pn.contains(name) && expr_is_float(value, fv) {
-        let rebound = format!("_div_{name}");
-        ren.insert(name.clone(), rebound.clone());
-        *name = rebound;
-        *type_annotation = Some(Type::Float);
-    }
-}
-
-fn promote_int_expr(value: &mut HirExpr, fv: &HashSet<String>) {
-    if expr_is_float(value, fv) {
-        return;
-    }
-    if let HirExpr::Literal(Literal::Int(k)) = value {
-        *value = HirExpr::Literal(Literal::Float(*k as f64));
-    } else if matches!(value, HirExpr::Var(_) | HirExpr::Binary { .. } | HirExpr::Unary { .. }) {
-        *value = HirExpr::Call { func: "float".into(), args: vec![value.clone()], kwargs: vec![] };
-    }
-}
-
-fn rename_if_needed(expr: &mut HirExpr, ren: &HashMap<String, String>) {
-    if !ren.is_empty() {
-        rename_expr(expr, ren);
-    }
-}
-
-fn rename_expr(expr: &mut HirExpr, ren: &HashMap<String, String>) {
-    match expr {
-        HirExpr::Var(s) => {
-            if let Some(new) = ren.get(s) {
-                *s = new.clone();
-            }
-        }
-        HirExpr::Unary { operand, .. } => rename_expr(operand, ren),
-        HirExpr::Binary { left: a, right: b, .. } => {
-            rename_expr(a, ren);
-            rename_expr(b, ren);
-        }
-        HirExpr::Call { args, kwargs, .. } => {
-            args.iter_mut().for_each(|a| rename_expr(a, ren));
-            kwargs.iter_mut().for_each(|(_, v)| rename_expr(v, ren));
-        }
-        HirExpr::FString { parts } => parts.iter_mut().for_each(|p| {
-            if let FStringPart::Expr(e) = p {
-                rename_expr(e, ren);
-            }
-        }),
-        _ => {}
     }
 }

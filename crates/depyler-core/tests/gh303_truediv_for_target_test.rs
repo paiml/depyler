@@ -73,3 +73,87 @@ def div_fresh(x: int) -> str:
              assert_eq!(generated::div_fresh(3).expect(\"ok\"), \"1.50\");",
     );
 }
+
+#[test]
+fn test_gh303_param_rebind_in_branch_and_loop_matches_python() {
+    let py = "\
+def div_param_branch(n: int, flag: bool) -> str:
+    if flag:
+        n = n / 2
+    return f\"{n:.2f}\"
+
+def div_param_else(n: int, flag: bool) -> str:
+    if flag:
+        n = n / 2
+    else:
+        return f\"{n:.2f}\"
+    return f\"{n:.2f}\"
+
+def div_param_loop(n: int, k: int) -> str:
+    for _ in range(k):
+        n = n / 2
+    return f\"{n:.2f}\"
+
+def div_param_while(n: int) -> str:
+    while n > 2:
+        n = n / 2
+    return f\"{n:.2f}\"
+
+def div_param_then_int(n: int, k: int) -> str:
+    n = n / 2
+    n = k
+    return f\"{n:.2f}\"
+
+def div_param_then_len(n: int, xs: list[int]) -> str:
+    n = n / 2
+    n = len(xs)
+    return f\"{n:.2f}\"
+";
+    run_generated(
+        py,
+        "    assert_eq!(generated::div_param_branch(3, true).expect(\"ok\"), \"1.50\");\n\
+             assert_eq!(generated::div_param_branch(3, false).expect(\"ok\"), \"3.00\");\n\
+             assert_eq!(generated::div_param_else(3, true).expect(\"ok\"), \"1.50\");\n\
+             assert_eq!(generated::div_param_else(3, false).expect(\"ok\"), \"3.00\");\n\
+             assert_eq!(generated::div_param_loop(9, 2).expect(\"ok\"), \"2.25\");\n\
+             assert_eq!(generated::div_param_while(12).expect(\"ok\"), \"1.50\");\n\
+             assert_eq!(generated::div_param_then_int(3, 5).expect(\"ok\"), \"5.00\");\n\
+             assert_eq!(generated::div_param_then_len(3, &vec![1, 2, 3]).expect(\"ok\"), \"3.00\");",
+    );
+}
+
+#[test]
+fn test_gh303_param_rebind_expr_and_try_traversal() {
+    let py = "\
+def div_param_ifexpr(n: int, flag: bool) -> float:
+    n = n / 2
+    return n if flag else 0.0
+
+def div_param_list_index(n: int) -> float:
+    n = n / 2
+    vals = [n]
+    idx = 0
+    return vals[idx]
+
+def div_param_method(n: int) -> str:
+    n = n / 2
+    return f\"{n:.2f}\".upper()
+
+def div_param_try(n: int) -> str:
+    n = n / 2
+    res = \"err\"
+    try:
+        res = f\"{n:.2f}\"
+    except Exception:
+        pass
+    return res
+";
+    run_generated(
+        py,
+        "    assert_eq!(generated::div_param_ifexpr(3, true).expect(\"ok\"), 1.5);\n\
+             assert_eq!(generated::div_param_ifexpr(3, false).expect(\"ok\"), 0.0);\n\
+             assert_eq!(generated::div_param_list_index(3).expect(\"ok\"), 1.5);\n\
+             assert_eq!(generated::div_param_method(3).expect(\"ok\"), \"1.50\");\n\
+             assert_eq!(generated::div_param_try(3).expect(\"ok\"), \"1.50\");",
+    );
+}
