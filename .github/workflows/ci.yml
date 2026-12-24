@@ -23,15 +23,17 @@ concurrency:
 
 jobs:
   ci:
-    uses: paiml/.github/.github/workflows/sovereign-ci.yml@63b915eb1073a5dea780ed10a08d3204b6bd27ea
+    uses: paiml/.github/.github/workflows/sovereign-ci.yml@5d2716be477d8fe82e7d22fce44618f312995dbf
     with:
       repo: ${{ github.event.repository.name }}
       runs_on: '["self-hosted","clean-room","X64"]'
+      # `gate` and `runner-smells` run on a seat this repository can use.
+      light_jobs_on_tier2_gate: true
     secrets: inherit
 
   release-hygiene:
     name: release-hygiene
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted","gate-light"]') }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted","tier2-gate"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Verify no stale nightly binary publishing (R297)
